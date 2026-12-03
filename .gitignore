@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local user data & generated assets (never commit personal libraries)
+/covers/
+/backups/
+game_metadata.json
+cheat_config.json
+*.exe
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
