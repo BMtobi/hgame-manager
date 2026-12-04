@@ -269,12 +269,45 @@ impl<'a> StreamReader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> CheatResult<Vec<u8>> {
-        if self.pos + n > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| CheatError::Marshal("Byte length overflow".into()))?;
+        if end > self.data.len() {
             return Err(CheatError::Marshal("Unexpected EOF reading bytes".into()));
         }
-        let res = self.data[self.pos..self.pos + n].to_vec();
-        self.pos += n;
+        let res = self.data[self.pos..end].to_vec();
+        self.pos = end;
         Ok(res)
+    }
+
+    fn read_nonneg_index(&mut self) -> CheatResult<usize> {
+        let n = self.read_fixnum()?;
+        if n < 0 {
+            return Err(CheatError::Marshal(format!(
+                "Negative index {n} at offset {}",
+                self.pos
+            )));
+        }
+        Ok(n as usize)
+    }
+
+    fn read_length(&mut self) -> CheatResult<usize> {
+        let n = self.read_fixnum()?;
+        if n < 0 {
+            return Err(CheatError::Marshal(format!(
+                "Negative length {n} at offset {}",
+                self.pos
+            )));
+        }
+        let u = n as usize;
+        let rem = self.data.len().saturating_sub(self.pos);
+        if u > rem {
+            return Err(CheatError::Marshal(format!(
+                "Length {u} exceeds remaining {rem} bytes"
+            )));
+        }
+        Ok(u)
     }
 
     fn read_fixnum(&mut self) -> CheatResult<i64> {
@@ -309,13 +342,19 @@ impl<'a> StreamReader<'a> {
         let t = self.read_byte()? as char;
         match t {
             ':' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let sym = self.read_bytes(n)?;
                 self.symbols.push(sym.clone());
                 Ok(sym)
             }
             ';' => {
-                let idx = self.read_fixnum()? as usize;
+                let idx_raw = self.read_fixnum()?;
+                if idx_raw < 0 {
+                    return Err(CheatError::Marshal(format!(
+                        "Negative symbol ref {idx_raw}"
+                    )));
+                }
+                let idx = idx_raw as usize;
                 self.symbols
                     .get(idx)
                     .cloned()
@@ -339,13 +378,13 @@ impl<'a> StreamReader<'a> {
                 Ok(self.doc.alloc(RubyVal::Fixnum(v)))
             }
             ':' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let sym = self.read_bytes(n)?;
                 self.symbols.push(sym.clone());
                 Ok(self.doc.alloc(RubyVal::Symbol(sym)))
             }
             ';' => {
-                let idx = self.read_fixnum()? as usize;
+                let idx = self.read_nonneg_index()?;
                 let sym = self
                     .symbols
                     .get(idx)
@@ -354,7 +393,7 @@ impl<'a> StreamReader<'a> {
                 Ok(self.doc.alloc(RubyVal::Symbol(sym)))
             }
             '@' => {
-                let idx = self.read_fixnum()? as usize;
+                let idx = self.read_nonneg_index()?;
                 self.objects
                     .get(idx)
                     .copied()
@@ -362,7 +401,7 @@ impl<'a> StreamReader<'a> {
             }
             'I' => {
                 let inner = self.read_object()?;
-                let count = self.read_fixnum()? as usize;
+                let count = self.read_length()?;
                 let mut ivs = Vec::with_capacity(count);
                 for _ in 0..count {
                     let k = self.read_symbol()?;
@@ -378,7 +417,7 @@ impl<'a> StreamReader<'a> {
                 Ok(inner)
             }
             '"' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let raw = self.read_bytes(n)?;
                 let id = self.doc.alloc(RubyVal::String {
                     raw,
@@ -390,7 +429,7 @@ impl<'a> StreamReader<'a> {
             '[' => {
                 let id = self.doc.alloc(RubyVal::Array(Vec::new()));
                 self.objects.push(id);
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
                     items.push(self.read_object()?);
@@ -405,7 +444,7 @@ impl<'a> StreamReader<'a> {
                     default_val: None,
                 });
                 self.objects.push(id);
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let mut pairs = Vec::with_capacity(n);
                 for _ in 0..n {
                     let k = self.read_object()?;
@@ -430,7 +469,7 @@ impl<'a> StreamReader<'a> {
                     ivars: Vec::new(),
                 });
                 self.objects.push(id);
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let mut ivars = Vec::with_capacity(n);
                 for _ in 0..n {
                     let k = self.read_symbol()?;
@@ -445,7 +484,7 @@ impl<'a> StreamReader<'a> {
             }
             'u' => {
                 let cls = self.read_symbol()?;
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let raw = self.read_bytes(n)?;
                 let id = self.doc.alloc(RubyVal::Userdef {
                     class_sym: cls,
@@ -470,7 +509,7 @@ impl<'a> StreamReader<'a> {
                 let cls = self.read_symbol()?;
                 let id = self.doc.alloc(RubyVal::Nil);
                 self.objects.push(id);
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let mut members = Vec::with_capacity(n);
                 for _ in 0..n {
                     let k = self.read_symbol()?;
@@ -484,7 +523,7 @@ impl<'a> StreamReader<'a> {
                 Ok(id)
             }
             'f' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let raw = self.read_bytes(n)?;
                 let id = self.doc.alloc(RubyVal::Float(raw));
                 self.objects.push(id);
@@ -492,7 +531,7 @@ impl<'a> StreamReader<'a> {
             }
             'l' => {
                 let sign = self.read_byte()? as char;
-                let short_len = self.read_fixnum()? as usize;
+                let short_len = self.read_length()?;
                 let raw = self.read_bytes(short_len * 2)?;
                 let mut acc: i128 = 0;
                 for (i, &b) in raw.iter().take(16).enumerate() {
@@ -506,21 +545,21 @@ impl<'a> StreamReader<'a> {
                 Ok(id)
             }
             'c' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let name = self.read_bytes(n)?;
                 let id = self.doc.alloc(RubyVal::Class(name));
                 self.objects.push(id);
                 Ok(id)
             }
             'm' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let name = self.read_bytes(n)?;
                 let id = self.doc.alloc(RubyVal::Module(name));
                 self.objects.push(id);
                 Ok(id)
             }
             '/' => {
-                let n = self.read_fixnum()? as usize;
+                let n = self.read_length()?;
                 let pat = self.read_bytes(n)?;
                 let opts = self.read_byte()?;
                 let id = self.doc.alloc(RubyVal::Regexp {
@@ -800,5 +839,47 @@ impl<'a> StreamWriter<'a> {
             | RubyVal::Userclass { .. }
             | RubyVal::Extended { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruby_marshal_roundtrip_primitives_and_array() {
+        let mut doc = MarshalDoc {
+            roots: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let v_int = doc.alloc(RubyVal::Fixnum(123_456));
+        let v_neg = doc.alloc(RubyVal::Fixnum(-42));
+        let v_str = doc.alloc(RubyVal::String {
+            raw: "測試字串".as_bytes().to_vec(),
+            ivars: Vec::new(),
+        });
+        let v_arr = doc.alloc(RubyVal::Array(vec![v_int, v_neg, v_str]));
+        doc.roots.push(v_arr);
+        let bytes = doc.dumps_all();
+
+        let doc2 = MarshalDoc::loads_all(&bytes).expect("roundtrip load");
+        assert_eq!(doc2.roots.len(), 1);
+        match doc2.get(doc2.roots[0]) {
+            RubyVal::Array(items) => {
+                assert_eq!(items.len(), 3);
+                assert!(matches!(doc2.get(items[0]), RubyVal::Fixnum(123_456)));
+                assert!(matches!(doc2.get(items[1]), RubyVal::Fixnum(-42)));
+                assert_eq!(doc2.as_string(items[2]), "測試字串");
+            }
+            other => panic!("Expected Array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ruby_marshal_rejects_negative_length_without_oom() {
+        // Header 4.8 + Array '[' + Fixnum -1 (encoded as -6i8 = 0xFA)
+        let bad = [0x04u8, 0x08, b'[', 0xFA];
+        let err = MarshalDoc::loads_all(&bad).err();
+        assert!(err.is_some());
     }
 }

@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
-use crate::backup::create_save_backup;
+use crate::backup::{atomic_write, create_save_backup, sanitize_name};
 use crate::error::{CheatError, CheatResult};
 
 pub fn js_unescape(input: &str) -> String {
@@ -121,17 +121,62 @@ impl TyranoSaveEditor {
         let mut res = Vec::new();
         if let Some(m) = map_opt {
             for (k, v) in m {
-                res.push((k.clone(), v.to_string()));
+                let raw = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                res.push((k.clone(), raw));
+            }
+        }
+        res
+    }
+
+    pub fn get_editable_entries(&self) -> Vec<(String, String, bool)> {
+        let map_opt = if let Some(slots) = self.data.get("data").and_then(Value::as_array) {
+            slots
+                .first()
+                .and_then(|s| s.get("stat"))
+                .and_then(|st| st.get("f"))
+                .and_then(Value::as_object)
+        } else if let Some(f) = self
+            .data
+            .get("stat")
+            .and_then(|st| st.get("f"))
+            .and_then(Value::as_object)
+        {
+            Some(f)
+        } else {
+            self.data.as_object()
+        };
+
+        let mut res = Vec::new();
+        if let Some(m) = map_opt {
+            for (k, v) in m {
+                let raw = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let is_scalar = !v.is_array() && !v.is_object();
+                res.push((k.clone(), raw, is_scalar));
             }
         }
         res
     }
 
     pub fn set_entry(&mut self, key: &str, raw_val: &str) {
-        let parsed = if let Ok(i) = raw_val.trim().parse::<i64>() {
+        let trimmed = raw_val.trim();
+        let parsed = if trimmed.eq_ignore_ascii_case("true") {
+            json!(true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            json!(false)
+        } else if let Ok(i) = trimmed.parse::<i64>() {
             json!(i)
-        } else if let Ok(f) = raw_val.trim().parse::<f64>() {
-            json!(f)
+        } else if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                json!(f)
+            } else {
+                json!(raw_val)
+            }
         } else {
             json!(raw_val)
         };
@@ -190,7 +235,7 @@ impl TyranoSaveEditor {
         } else {
             js_escape(&json_str)
         };
-        fs::write(&self.save_path, out.as_bytes())?;
+        atomic_write(&self.save_path, out.as_bytes())?;
         Ok(self.save_path.clone())
     }
 }
@@ -213,7 +258,10 @@ pub fn unlock_tyrano_system_cg(game_dir: &Path) -> CheatResult<(PathBuf, usize)>
     if let Ok(txt) = fs::read_to_string(&cfg) {
         if let Ok(re) = Regex::new(r";projectID\s*=\s*([^;\r\n]+)") {
             if let Some(c) = re.captures(&txt) {
-                project_id = c[1].trim().to_string();
+                let candidate = sanitize_name(c[1].trim());
+                if !candidate.is_empty() && candidate != "_" {
+                    project_id = candidate;
+                }
             }
         }
     }
@@ -263,6 +311,9 @@ pub fn unlock_tyrano_system_cg(game_dir: &Path) -> CheatResult<(PathBuf, usize)>
 
     let count = map.len();
     let json_str = serde_json::to_string(&Value::Object(map))?;
-    fs::write(&sf_file, js_escape(&json_str).as_bytes())?;
+    if sf_file.exists() {
+        create_save_backup(&sf_file, &project_id)?;
+    }
+    atomic_write(&sf_file, js_escape(&json_str).as_bytes())?;
     Ok((sf_file, count))
 }

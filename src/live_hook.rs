@@ -27,6 +27,78 @@ pub enum RgssHookKind {
     RgssArchive,
 }
 
+fn decode_utf8_or_sjis(raw: &[u8]) -> (String, bool) {
+    match std::str::from_utf8(raw) {
+        Ok(s) => (s.to_string(), false),
+        Err(_) => {
+            let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(raw);
+            (cow.into_owned(), true)
+        }
+    }
+}
+
+fn encode_utf8_or_sjis(text: &str, use_sjis: bool) -> Vec<u8> {
+    if use_sjis {
+        let (cow, _, _) = encoding_rs::SHIFT_JIS.encode(text);
+        cow.into_owned()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+fn patch_game_ini_bytes(ini_raw: &[u8], ext: &str) -> Vec<u8> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)Scripts\s*=\s*Data[\\/]+Scripts\.(rvdata2|rvdata|rxdata)")
+            .expect("valid Game.ini Scripts regex")
+    });
+    let (ini_text, was_sjis) = decode_utf8_or_sjis(ini_raw);
+    let ini_mod = re
+        .replace(&ini_text, format!(r"Scripts=Data\Scripts_mtool.{ext}"))
+        .into_owned();
+    encode_utf8_or_sjis(&ini_mod, was_sjis)
+}
+
+fn parse_live_state_summary(text: &str) -> String {
+    let val: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+
+    let gold = val.get("gold").and_then(Value::as_i64);
+    let exp_mult = val
+        .get("exp_mult")
+        .or_else(|| val.get("expMult"))
+        .and_then(Value::as_f64);
+    let gold_mult = val
+        .get("gold_mult")
+        .or_else(|| val.get("goldMult"))
+        .and_then(Value::as_f64);
+    let god_mode = val
+        .get("god_mode")
+        .or_else(|| val.get("godMode"))
+        .and_then(Value::as_bool);
+    let no_clip = val
+        .get("no_clip")
+        .or_else(|| val.get("noClip"))
+        .and_then(Value::as_bool);
+
+    let mut parts = Vec::new();
+    if let Some(g) = gold {
+        parts.push(format!("金錢: {g}"));
+    }
+    if let Some(em) = exp_mult {
+        parts.push(format!("EXP倍率: {em}x"));
+    }
+    if let Some(gm) = gold_mult {
+        parts.push(format!("金錢倍率: {gm}x"));
+    }
+    if let Some(god) = god_mode {
+        parts.push(format!("無敵: {}", if god { "開" } else { "關" }));
+    }
+    if let Some(nc) = no_clip {
+        parts.push(format!("穿牆: {}", if nc { "開" } else { "關" }));
+    }
+    parts.join(" | ")
+}
+
 fn overlay_js_src() -> PathBuf {
     app_root().join("overlays").join("mtool_nwjs_overlay.js")
 }
@@ -36,7 +108,8 @@ fn rgss_hook_src() -> PathBuf {
 }
 
 pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![
+    // Fast path: check fixed well-known locations first without walking the directory tree
+    let fixed = [
         game_dir.join("www").join("index.html"),
         game_dir.join("index.html"),
         game_dir.join("Game").join("www").join("index.html"),
@@ -44,6 +117,9 @@ pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
         game_dir.join("data").join("www").join("index.html"),
         game_dir.join("中国版_本体").join("index.html"),
     ];
+    if let Some(found) = fixed.into_iter().find(|c| c.exists()) {
+        return Some(found);
+    }
     for entry in WalkDir::new(game_dir)
         .max_depth(4)
         .into_iter()
@@ -57,10 +133,10 @@ pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
         .flatten()
     {
         if entry.file_type().is_file() && entry.file_name().to_string_lossy() == "index.html" {
-            candidates.push(entry.into_path());
+            return Some(entry.into_path());
         }
     }
-    candidates.into_iter().find(|c| c.exists())
+    None
 }
 
 pub fn find_rgss_hook_target(game_dir: &Path) -> Option<(RgssHookKind, PathBuf)> {
@@ -263,18 +339,21 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
             RgssHookKind::RubyFile => {
                 create_save_backup(&path, game_name)?;
                 let raw_bytes = fs::read(&path)?;
-                let mut txt = String::from_utf8_lossy(&raw_bytes).into_owned();
+                let (mut txt, was_sjis) = decode_utf8_or_sjis(&raw_bytes);
                 if txt.contains("MTOOL_RGSS_CHEAT_HOOK_START") {
-                    if let Ok(re) = Regex::new(
-                        r"(?s)# === MTOOL_RGSS_CHEAT_HOOK_START ===.*?# === MTOOL_RGSS_CHEAT_HOOK_END ===",
-                    ) {
-                        txt = re.replace(&txt, hook_code.trim()).into_owned();
-                    }
+                    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+                    let re = RE.get_or_init(|| {
+                        Regex::new(
+                            r"(?s)# === MTOOL_RGSS_CHEAT_HOOK_START ===.*?# === MTOOL_RGSS_CHEAT_HOOK_END ===",
+                        )
+                        .expect("valid RGSS hook marker regex")
+                    });
+                    txt = re.replace(&txt, hook_code.trim()).into_owned();
                 } else {
                     txt.push_str("\n\n");
                     txt.push_str(&hook_code);
                 }
-                fs::write(&path, txt.as_bytes())?;
+                fs::write(&path, encode_utf8_or_sjis(&txt, was_sjis))?;
                 return Ok((
                     true,
                     format!(
@@ -319,16 +398,8 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
                         let ini_path = parent.join("Game.ini");
                         create_save_backup(&ini_path, game_name)?;
                         let ini_raw = fs::read(&ini_path)?;
-                        let ini_text = String::from_utf8_lossy(&ini_raw).into_owned();
-                        let ini_mod = if let Ok(re) = Regex::new(
-                            r"(?i)Scripts\s*=\s*Data[\\/]+Scripts\.(rvdata2|rvdata|rxdata)",
-                        ) {
-                            re.replace(&ini_text, format!(r"Scripts=Data\Scripts_mtool.{ext}"))
-                                .into_owned()
-                        } else {
-                            ini_text
-                        };
-                        fs::write(&ini_path, ini_mod.as_bytes())?;
+                        let ini_out = patch_game_ini_bytes(&ini_raw, ext);
+                        fs::write(&ini_path, ini_out)?;
                         return Ok((
                             true,
                             format!(
@@ -548,35 +619,47 @@ pub fn read_live_state(game_dir: &Path, engine: &str) -> Option<LiveState> {
         .unwrap_or(999.0);
 
     let text = fs::read_to_string(&state_file).unwrap_or_default();
-    let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
-
-    let gold = val.get("gold").and_then(Value::as_i64);
-    let exp_mult = val.get("exp_mult").and_then(Value::as_f64);
-    let gold_mult = val.get("gold_mult").and_then(Value::as_f64);
-    let god_mode = val.get("god_mode").and_then(Value::as_bool);
-    let no_clip = val.get("no_clip").and_then(Value::as_bool);
-
-    let mut parts = Vec::new();
-    if let Some(g) = gold {
-        parts.push(format!("金錢: {g}"));
-    }
-    if let Some(em) = exp_mult {
-        parts.push(format!("EXP倍率: {em}x"));
-    }
-    if let Some(gm) = gold_mult {
-        parts.push(format!("金錢倍率: {gm}x"));
-    }
-    if let Some(god) = god_mode {
-        parts.push(format!("無敵: {}", if god { "開" } else { "關" }));
-    }
-    if let Some(nc) = no_clip {
-        parts.push(format!("穿牆: {}", if nc { "開" } else { "關" }));
-    }
+    let raw_summary = parse_live_state_summary(&text);
 
     Some(LiveState {
         connected: age < 3.5,
         pending,
         age_sec: (age * 10.0).round() / 10.0,
-        raw_summary: parts.join(" | "),
+        raw_summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_state_parses_camelcase_and_snakecase() {
+        let camel = r#"{"gold":99999,"godMode":true,"noClip":false,"expMult":5,"goldMult":10}"#;
+        let s1 = parse_live_state_summary(camel);
+        assert!(s1.contains("金錢: 99999"));
+        assert!(s1.contains("EXP倍率: 5x"));
+        assert!(s1.contains("金錢倍率: 10x"));
+        assert!(s1.contains("無敵: 開"));
+        assert!(s1.contains("穿牆: 關"));
+
+        let snake = r#"{"gold":123,"god_mode":false,"no_clip":true,"exp_mult":2.5,"gold_mult":3}"#;
+        let s2 = parse_live_state_summary(snake);
+        assert!(s2.contains("金錢: 123"));
+        assert!(s2.contains("EXP倍率: 2.5x"));
+        assert!(s2.contains("金錢倍率: 3x"));
+        assert!(s2.contains("無敵: 關"));
+        assert!(s2.contains("穿牆: 開"));
+    }
+
+    #[test]
+    fn patch_game_ini_preserves_shift_jis_title() {
+        let orig = "[Game]\r\nLibrary=RGSS301.dll\r\nScripts=Data\\Scripts.rvdata2\r\nTitle=日本語テスト\r\n";
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(orig);
+        let patched = patch_game_ini_bytes(&sjis_bytes, "rvdata2");
+        let (decoded, _, had_err) = encoding_rs::SHIFT_JIS.decode(&patched);
+        assert!(!had_err);
+        assert!(decoded.contains("Scripts=Data\\Scripts_mtool.rvdata2"));
+        assert!(decoded.contains("Title=日本語テスト"));
+    }
 }

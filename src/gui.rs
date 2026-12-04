@@ -1,6 +1,6 @@
 //! Native Rust GUI (egui/eframe) — Steam-Style 16:10 Cover Gallery + Full-Window 3-Tab Cheat Workspace.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,7 +29,8 @@ use crate::live_hook::{
     uninstall_live_hook, LiveState,
 };
 use crate::memory_scanner::{
-    list_running_processes, MemoryScanner, ProcessInfo, ScanComparison, ScanValueType,
+    list_running_processes, MemoryScanner, ProcessInfo, ScanCandidate, ScanComparison,
+    ScanValueType,
 };
 use crate::metadata::{
     collect_all_tags, extract_any_store_code, fetch_all_store_info, fetch_dlsite_title_by_rj,
@@ -37,10 +38,9 @@ use crate::metadata::{
     fetch_steam_title_by_id, fetch_tags_by_code, format_detail_title, get_game_display_info,
     get_game_full_info, get_game_last_played, get_game_release_date, get_game_source_explicit,
     get_game_steam_id, get_game_store_urls, get_game_tags, get_game_tags_slice, infer_game_source,
-    load_metadata, normalize_ra_code, normalize_rj_code, normalize_steam_id, normalize_tags,
-    record_game_last_played, resolve_saved_exe_path, save_metadata, set_game_exe_path,
-    set_game_metadata, set_game_release_date, set_game_source, set_game_steam_id, set_game_tags,
-    MetadataMap, StoreBundle,
+    load_metadata, normalize_ra_code, normalize_release_date, normalize_rj_code,
+    normalize_steam_id, normalize_tags, record_game_last_played, resolve_saved_exe_path,
+    save_metadata, set_game_exe_path, set_game_tags, MetadataMap, StoreBundle,
 };
 use crate::save_es3::UnityEs3SaveEditor;
 use crate::save_rgss::RgssSaveEditor;
@@ -56,10 +56,10 @@ const ACCENT_BLUE: Color32 = Color32::from_rgb(31, 111, 235);
 const TEXT_MAIN: Color32 = Color32::from_rgb(230, 237, 243);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 const PLAYED_GOLD: Color32 = Color32::from_rgb(245, 158, 11);
-const PLAYED_GOLD_BG: Color32 = Color32::from_rgb(180, 83, 9);
 const DISABLED_BG: Color32 = Color32::from_rgb(30, 36, 46);
 const DISABLED_TEXT: Color32 = Color32::from_rgb(100, 116, 139);
 const PLAYED_TAG: &str = "已遊玩";
+const MAX_COVER_TEXTURES: usize = 200;
 
 fn is_save_supported(engine: &str) -> bool {
     matches!(
@@ -304,6 +304,34 @@ struct GalleryFilterKey {
     selected_tags: BTreeSet<String>,
 }
 
+enum BgEvent {
+    MemScanDone {
+        pid: u32,
+        vtype: ScanValueType,
+        candidates: Vec<ScanCandidate>,
+        status: String,
+    },
+    CoverPreviewReady {
+        game_name: String,
+        result: Result<(DynamicImage, String), String>,
+    },
+    QuickCoverApplied {
+        game_name: String,
+        result: Result<(PathBuf, String), String>,
+    },
+    MetaFieldFetched {
+        folder: String,
+        title: Option<String>,
+        release_date: Option<String>,
+        status: String,
+    },
+    TagsFetched {
+        folder: String,
+        tags: Vec<String>,
+        status: String,
+    },
+}
+
 struct FullFetchResultMsg {
     folder: String,
     rj: String,
@@ -312,7 +340,7 @@ struct FullFetchResultMsg {
     result: Result<(StoreBundle, Option<PathBuf>), String>,
 }
 
-type ScanResultMsg = (Option<PathBuf>, Vec<GameEntry>, MetadataMap);
+type ScanResultMsg = (Option<PathBuf>, Vec<GameEntry>);
 
 pub struct CheatGuiApp {
     library_roots: Vec<PathBuf>,
@@ -325,6 +353,7 @@ pub struct CheatGuiApp {
     cached_all_tags: Vec<(String, usize)>,
     cached_missing_release_cnt: usize,
     cover_textures: HashMap<String, Option<TextureHandle>>,
+    cover_lru: VecDeque<String>,
     cover_loading: HashSet<String>,
     cover_req_tx: Sender<(String, PathBuf)>,
     cover_res_rx: Receiver<(String, Option<ColorImage>)>,
@@ -334,6 +363,9 @@ pub struct CheatGuiApp {
     release_date_progress: Option<(usize, usize)>,
     full_fetch_rx: Option<Receiver<FullFetchResultMsg>>,
     is_full_fetching: bool,
+    bg_tx: Sender<BgEvent>,
+    bg_rx: Receiver<BgEvent>,
+    mem_scanning: bool,
     retired_textures: Vec<(u8, TextureHandle)>,
 
     // Navigation & Filtering
@@ -367,6 +399,8 @@ pub struct CheatGuiApp {
     save_sw_search: String,
     save_inv_category: String,
     save_inv_search: String,
+    save_kv_search: String,
+    save_dirty: bool,
     edit_var_id: Option<usize>,
     edit_var_val: String,
     edit_item_id: Option<usize>,
@@ -417,6 +451,7 @@ impl CheatGuiApp {
             }
         });
 
+        let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
         let (saved_sort_key, saved_sort_asc) = load_sort_pref();
         let sort_by = GameSortBy::from_key(&saved_sort_key);
         let sort_asc = saved_sort_asc.unwrap_or_else(|| sort_by.default_asc());
@@ -432,6 +467,7 @@ impl CheatGuiApp {
             cached_all_tags: Vec::new(),
             cached_missing_release_cnt: 0,
             cover_textures: HashMap::new(),
+            cover_lru: VecDeque::new(),
             cover_loading: HashSet::new(),
             cover_req_tx,
             cover_res_rx,
@@ -441,6 +477,9 @@ impl CheatGuiApp {
             release_date_progress: None,
             full_fetch_rx: None,
             is_full_fetching: false,
+            bg_tx,
+            bg_rx,
+            mem_scanning: false,
             retired_textures: Vec::new(),
             view: AppView::Gallery,
             selected_game_idx: None,
@@ -468,6 +507,8 @@ impl CheatGuiApp {
             save_sw_search: String::new(),
             save_inv_category: "items".to_string(),
             save_inv_search: String::new(),
+            save_kv_search: String::new(),
+            save_dirty: false,
             edit_var_id: None,
             edit_var_val: String::new(),
             edit_item_id: None,
@@ -566,14 +607,14 @@ impl CheatGuiApp {
             self.status_toast = format!("⏳ 正在背景掃描全部 {} 個資料庫...", roots_snapshot.len());
         }
 
+        let meta_snapshot = self.metadata.clone();
         thread::spawn(move || {
-            let meta = load_metadata();
             let mut scanned = match &target_root {
                 Some(root) => scan_single_library(root, true),
                 None => scan_multiple_libraries(&roots_snapshot, true),
             };
-            apply_saved_exe_overrides(&mut scanned, &meta);
-            let _ = tx.send((target_root, scanned, meta));
+            apply_saved_exe_overrides(&mut scanned, &meta_snapshot);
+            let _ = tx.send((target_root, scanned));
             repaint_ctx.request_repaint();
         });
     }
@@ -583,10 +624,11 @@ impl CheatGuiApp {
             Some(rx) => rx.try_recv().ok(),
             None => None,
         };
-        if let Some((target_root, scanned, meta)) = finished {
+        if let Some((target_root, mut scanned)) = finished {
             self.scan_res_rx = None;
             self.is_scanning = false;
-            self.metadata = meta;
+            // Re-apply latest authoritative main-thread exe overrides without overwriting self.metadata
+            apply_saved_exe_overrides(&mut scanned, &self.metadata);
             self.selected_game_idx = None;
             self.lucky_modal = None;
 
@@ -650,6 +692,9 @@ impl CheatGuiApp {
         thread::spawn(move || {
             let mut updated = 0usize;
             for (idx, (folder, rj, ra, sid)) in jobs.into_iter().enumerate() {
+                if idx > 0 {
+                    thread::sleep(Duration::from_millis(350));
+                }
                 let found = fetch_release_date_for_game(&rj, &ra, &sid);
                 if found.is_some() {
                     updated += 1;
@@ -673,6 +718,7 @@ impl CheatGuiApp {
         };
         let mut finished = false;
         let mut dirty = false;
+        let mut last_done = 0usize;
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 ReleaseDateBatchMsg::Progress {
@@ -681,6 +727,7 @@ impl CheatGuiApp {
                     done,
                     total,
                 } => {
+                    last_done = done;
                     self.release_date_progress = Some((done, total));
                     if let Some(date) = release_date {
                         let entry = self.metadata.entry(folder).or_default();
@@ -698,8 +745,12 @@ impl CheatGuiApp {
             }
         }
         if dirty {
-            let _ = save_metadata(&self.metadata);
             self.bump_data_version();
+            if finished || last_done.is_multiple_of(15) {
+                let _ = save_metadata(&self.metadata);
+            }
+        } else if finished {
+            let _ = save_metadata(&self.metadata);
         }
         if !finished {
             self.release_date_rx = Some(rx);
@@ -870,14 +921,34 @@ impl CheatGuiApp {
         }
     }
 
+    fn touch_cover_lru(&mut self, game_name: &str) {
+        if let Some(pos) = self.cover_lru.iter().position(|k| k == game_name) {
+            self.cover_lru.remove(pos);
+        }
+        self.cover_lru.push_back(game_name.to_string());
+    }
+
+    fn evict_cover_lru_if_needed(&mut self) {
+        while self.cover_textures.len() > MAX_COVER_TEXTURES {
+            if let Some(oldest) = self.cover_lru.pop_front() {
+                if let Some(Some(old_tex)) = self.cover_textures.remove(&oldest) {
+                    self.retired_textures.push((3, old_tex));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     fn get_or_load_cover(
         &mut self,
         _ctx: &egui::Context,
         game_name: &str,
         cover_path: Option<&Path>,
     ) -> Option<TextureHandle> {
-        if let Some(entry) = self.cover_textures.get(game_name) {
-            return entry.clone();
+        if let Some(entry) = self.cover_textures.get(game_name).cloned() {
+            self.touch_cover_lru(game_name);
+            return entry;
         }
         if let Some(path) = cover_path {
             if self.cover_loading.insert(game_name.to_string()) {
@@ -887,6 +958,8 @@ impl CheatGuiApp {
             }
         } else {
             self.cover_textures.insert(game_name.to_string(), None);
+            self.touch_cover_lru(game_name);
+            self.evict_cover_lru_if_needed();
         }
         None
     }
@@ -897,9 +970,11 @@ impl CheatGuiApp {
                 Ok((name, img_opt)) => {
                     self.cover_loading.remove(&name);
                     let tex = img_opt.map(|ci| ctx.load_texture(&name, ci, TextureOptions::LINEAR));
-                    if let Some(Some(old)) = self.cover_textures.insert(name, tex) {
+                    if let Some(Some(old)) = self.cover_textures.insert(name.clone(), tex) {
                         self.retired_textures.push((3, old));
                     }
+                    self.touch_cover_lru(&name);
+                    self.evict_cover_lru_if_needed();
                 }
                 Err(_) => break,
             }
@@ -908,6 +983,9 @@ impl CheatGuiApp {
 
     fn invalidate_cover(&mut self, game_name: &str, new_path: PathBuf) {
         self.cover_loading.remove(game_name);
+        if let Some(pos) = self.cover_lru.iter().position(|k| k == game_name) {
+            self.cover_lru.remove(pos);
+        }
         if let Some(Some(old_tex)) = self.cover_textures.remove(game_name) {
             self.retired_textures.push((3, old_tex));
         }
@@ -922,7 +1000,11 @@ impl CheatGuiApp {
         self.selected_game_idx = Some(idx);
         self.view = AppView::Detail;
         self.save_editor = None;
+        self.save_dirty = false;
+        self.save_kv_search.clear();
         self.selected_save_idx = 0;
+        self.live_god_mode = false;
+        self.live_no_clip = false;
         self.edit_var_id = None;
         self.edit_item_id = None;
         self.edit_kv_key = None;
@@ -956,6 +1038,7 @@ impl CheatGuiApp {
         game_folder: &Path,
         game_name: &str,
     ) {
+        self.save_dirty = false;
         self.edit_var_id = None;
         self.edit_item_id = None;
         self.edit_kv_key = None;
@@ -1079,9 +1162,29 @@ impl CheatGuiApp {
     }
 
     fn open_store_url(url: &str) -> String {
-        match Command::new("cmd").args(["/C", "start", "", url]).spawn() {
-            Ok(_) => format!("🌐 已開啟商店頁面: {url}"),
-            Err(e) => format!("❌ 開啟瀏覽器失敗: {e}"),
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return "❌ 拒絕開啟非法的商店網址（僅允許 http/https）".to_string();
+        }
+        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let url_w: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Both `open_w` and `url_w` are NUL-terminated UTF-16 buffers valid for the duration of the call.
+        let res = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                open_w.as_ptr(),
+                url_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) > 32 {
+            format!("🌐 已開啟商店頁面: {trimmed}")
+        } else {
+            format!("❌ 開啟瀏覽器失敗 (ShellExecuteW code={})", res as isize)
         }
     }
 
@@ -1351,17 +1454,119 @@ impl CheatGuiApp {
         });
     }
 
-    fn quick_paste_clipboard_cover(&mut self, game_name: &str) {
-        match grab_image_from_clipboard() {
-            Ok((img, src_desc)) => match set_custom_cover_from_image(game_name, &img) {
-                Ok(path) => {
-                    self.invalidate_cover(game_name, path);
-                    self.status_toast = format!("✅ 已套用{src_desc}為「{game_name}」封面");
+    fn poll_bg_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::MemScanDone {
+                    pid,
+                    vtype,
+                    candidates,
+                    status,
+                } => {
+                    self.mem_scanning = false;
+                    if let Some(sc) = self.mem_scanner.as_mut() {
+                        if sc.pid == pid {
+                            sc.value_type = vtype;
+                            sc.candidates = candidates;
+                        }
+                    }
+                    self.mem_status = status;
                 }
-                Err(e) => self.status_toast = format!("❌ 儲存封面失敗: {e}"),
-            },
-            Err(e) => self.status_toast = format!("⚠ {e}"),
+                BgEvent::CoverPreviewReady { game_name, result } => {
+                    if let Some(modal) = self.cover_modal.as_mut() {
+                        if modal.game_name == game_name {
+                            match result {
+                                Ok((img, msg)) => {
+                                    if let Some(old) = modal.preview_tex.take() {
+                                        self.retired_textures.push((3, old));
+                                    }
+                                    modal.preview_tex =
+                                        Some(dynamic_image_to_texture(ctx, "cover_preview", &img));
+                                    modal.pending_img = Some(img);
+                                    modal.status_msg = msg;
+                                }
+                                Err(err) => {
+                                    modal.status_msg = err;
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::QuickCoverApplied { game_name, result } => match result {
+                    Ok((dst, msg)) => {
+                        self.invalidate_cover(&game_name, dst);
+                        self.status_toast = msg.clone();
+                        if let Some(m) = self.tag_modal.as_mut() {
+                            if m.folder_name == game_name {
+                                m.status_msg = msg;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.status_toast = err.clone();
+                        if let Some(m) = self.tag_modal.as_mut() {
+                            if m.folder_name == game_name {
+                                m.status_msg = err;
+                            }
+                        }
+                    }
+                },
+                BgEvent::MetaFieldFetched {
+                    folder,
+                    title,
+                    release_date,
+                    status,
+                } => {
+                    if let Some(m) = self.meta_modal.as_mut() {
+                        if m.folder_name == folder {
+                            if let Some(t) = title {
+                                m.display_name = t;
+                            }
+                            if let Some(rd) = release_date {
+                                m.release_date = rd;
+                            }
+                            m.status_msg = status;
+                        }
+                    }
+                }
+                BgEvent::TagsFetched {
+                    folder,
+                    tags,
+                    status,
+                } => {
+                    if let Some(m) = self.tag_modal.as_mut() {
+                        if m.folder_name == folder {
+                            if !tags.is_empty() {
+                                m.tags.extend(tags);
+                                m.tags = normalize_tags(std::mem::take(&mut m.tags));
+                            }
+                            m.status_msg = status;
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    fn quick_paste_clipboard_cover(&mut self, ctx: &egui::Context, game_name: &str) {
+        let gname = game_name.to_string();
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.status_toast = format!("⏳ 正在讀取剪貼簿並設定「{gname}」封面...");
+        thread::spawn(move || {
+            let result = match grab_image_from_clipboard() {
+                Ok((img, src_desc)) => match set_custom_cover_from_image(&gname, &img) {
+                    Ok(path) => Ok((path, format!("✅ 已套用{src_desc}為「{gname}」封面"))),
+                    Err(e) => Err(format!("❌ 儲存封面失敗: {e}")),
+                },
+                Err(e) => Err(format!("⚠ {e}")),
+            };
+            let _ = tx.send(BgEvent::QuickCoverApplied {
+                game_name: gname,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
     }
 }
 
@@ -1380,6 +1585,8 @@ impl eframe::App for CheatGuiApp {
         self.poll_release_date_batch();
         // Check if background one-click full store fetch finished
         self.poll_full_store_fetch();
+        // Drain unified background events (memory scan, modal HTTP fetches, cover downloads)
+        self.poll_bg_events(ctx);
         // Periodic live state polling in Detail -> LiveHook tab
         if self.view == AppView::Detail && self.detail_tab == DetailTab::LiveHook {
             if self.last_live_poll.elapsed() >= Duration::from_secs(1) {
@@ -1391,40 +1598,50 @@ impl eframe::App for CheatGuiApp {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        // Bottom Status Bar
+        // Bottom Status Bar (left: color-coded toast with truncation; right: concise library stats)
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 Frame::none()
                     .fill(Color32::from_rgb(16, 21, 28))
-                    .inner_margin(Margin::symmetric(12.0, 6.0)),
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(35, 45, 59)))
+                    .inner_margin(Margin::symmetric(14.0, 6.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let lib_summary = if self.library_roots.len() == 1 {
-                        format!("📂 資料庫: {}", self.library_roots[0].display())
+                    let lib_tooltip = self
+                        .library_roots
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let shown = self.cached_filtered_indices.len();
+                    let total = self.games.len();
+                    let stats_txt = if shown == total {
+                        format!("共 {total} 款｜{} 個資料庫", self.library_roots.len())
                     } else {
-                        let names: Vec<String> = self
-                            .library_roots
-                            .iter()
-                            .map(|p| library_display_name(p))
-                            .collect();
                         format!(
-                            "📚 {} 個資料庫: {}",
-                            self.library_roots.len(),
-                            names.join(" / ")
+                            "顯示 {shown} / {total} 款｜{} 個資料庫",
+                            self.library_roots.len()
                         )
                     };
-                    ui.label(RichText::new(lib_summary).size(12.0).color(TEXT_MUTED));
-                    ui.separator();
+
                     let msg = if self.status_toast.is_empty() {
-                        format!(
-                            "共偵測 {} 款遊戲 | Hgame管理 (Rust Native)",
-                            self.games.len()
-                        )
+                        "就緒｜左鍵進入修改器，右鍵開啟快捷選單".to_string()
                     } else {
                         self.status_toast.clone()
                     };
-                    ui.label(RichText::new(msg).size(12.0).color(STEAM_BLUE));
+                    let msg_col = toast_color(&msg);
+                    let avail = (ui.available_width() - 220.0).max(160.0);
+                    ui.add_sized(
+                        [avail, 18.0],
+                        egui::Label::new(RichText::new(&msg).size(12.0).color(msg_col)).truncate(),
+                    )
+                    .on_hover_text(&msg);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(stats_txt).size(12.0).color(TEXT_MUTED))
+                            .on_hover_text(lib_tooltip);
+                    });
                 });
             });
 
@@ -1432,6 +1649,18 @@ impl eframe::App for CheatGuiApp {
         match self.view {
             AppView::Gallery => self.render_gallery_view(ctx),
             AppView::Detail => self.render_detail_view(ctx),
+        }
+
+        // Modal Backdrop Scrim (absorbs background clicks & separates modal layer)
+        let any_modal_open = self.cover_modal.is_some()
+            || self.meta_modal.is_some()
+            || self.tag_modal.is_some()
+            || self.actor_modal.is_some()
+            || self.lucky_modal.is_some()
+            || self.library_modal_open
+            || self.store_picker_modal.is_some();
+        if any_modal_open {
+            render_modal_backdrop(ctx);
         }
 
         // Modals
@@ -1446,54 +1675,111 @@ impl eframe::App for CheatGuiApp {
 }
 
 impl CheatGuiApp {
+    fn has_active_filters(&self) -> bool {
+        !self.search_query.trim().is_empty()
+            || self.engine_filter != EngineFilter::All
+            || self.source_filter != SourceFilter::All
+            || self.played_filter != PlayedFilter::All
+            || self.selected_library_filter.is_some()
+            || !self.selected_tags.is_empty()
+    }
+
+    fn clear_all_filters(&mut self) {
+        self.search_query.clear();
+        self.engine_filter = EngineFilter::All;
+        self.source_filter = SourceFilter::All;
+        self.played_filter = PlayedFilter::All;
+        self.selected_library_filter = None;
+        self.selected_tags.clear();
+    }
+
     fn render_gallery_view(&mut self, ctx: &egui::Context) {
         self.ensure_gallery_cache();
+        let shown_cnt = self.cached_filtered_indices.len();
+        let total_cnt = self.games.len();
+        let filters_active = self.has_active_filters();
+
         egui::TopBottomPanel::top("gallery_header")
             .frame(
                 Frame::none()
                     .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(16.0, 12.0)),
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(35, 45, 59)))
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
+                // Row 1: Title + Responsive Search + Count + Primary Actions
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 28.0;
                     ui.label(
-                        RichText::new("⚡ Hgame管理")
-                            .size(20.0)
+                        RichText::new("⚡ 通用遊戲修改器")
+                            .size(19.0)
                             .strong()
                             .color(STEAM_BLUE),
                     );
-                    ui.add_space(12.0);
-                    ui.add(
+                    ui.add_space(8.0);
+                    let search_w = (ui.available_width() - 470.0).clamp(150.0, 290.0);
+                    ui.add_sized(
+                        [search_w, 28.0],
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("🔍 搜尋遊戲名稱、資料夾、RJ/RA 編號或 #標籤...")
-                            .desired_width(300.0),
+                            .hint_text("🔍 搜尋名稱、RJ/RA、#標籤...")
+                            .vertical_align(Align::Center),
                     );
+                    if !self.search_query.is_empty()
+                        && ui
+                            .add(egui::Button::new("✕").min_size(Vec2::new(26.0, 28.0)))
+                            .on_hover_text("清除搜尋關鍵字")
+                            .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                    let count_txt = if shown_cnt == total_cnt {
+                        format!("{total_cnt} 款")
+                    } else {
+                        format!("{shown_cnt} / {total_cnt} 款")
+                    };
+                    ui.label(
+                        RichText::new(count_txt)
+                            .size(12.0)
+                            .color(if filters_active {
+                                STEAM_BLUE
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    );
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let rescan_label = if self.is_scanning {
-                            "⏳ 掃描中..."
-                        } else if let Some(ref sel) = self.selected_library_filter {
-                            let _ = sel;
-                            "🔄 重掃目前庫"
+                            "⏳ 掃描中"
+                        } else if self.selected_library_filter.is_some() {
+                            "🔄 重掃此庫"
                         } else {
-                            "🔄 重掃全部"
+                            "🔄 重掃"
                         };
                         if ui
-                            .add_enabled(!self.is_scanning, egui::Button::new(rescan_label))
+                            .add_enabled(
+                                !self.is_scanning,
+                                egui::Button::new(rescan_label).min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("重新掃描遊戲庫資料夾")
                             .clicked()
                         {
                             let target = self.selected_library_filter.clone();
                             self.start_async_rescan(ctx, target);
                         }
-                        if ui.button("📚 資料庫管理").clicked() {
+                        if ui
+                            .add(egui::Button::new("📚 資料庫").min_size(Vec2::new(0.0, 28.0)))
+                            .on_hover_text("管理多個遊戲資料庫根目錄")
+                            .clicked()
+                        {
                             self.library_modal_open = true;
                         }
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new("➕ 加入單獨資料夾").color(Color32::WHITE),
-                                )
-                                .fill(ACCENT_BLUE),
+                                egui::Button::new(RichText::new("➕ 資料夾").color(Color32::WHITE))
+                                    .fill(ACCENT_BLUE)
+                                    .min_size(Vec2::new(0.0, 28.0)),
                             )
+                            .on_hover_text("手動加入單一獨立遊戲資料夾")
                             .clicked()
                         {
                             if let Some(dir) = rfd::FileDialog::new()
@@ -1516,7 +1802,8 @@ impl CheatGuiApp {
                                 egui::Button::new(
                                     RichText::new("🎲 好手氣").strong().color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(147, 51, 234)),
+                                .fill(Color32::from_rgb(124, 58, 237))
+                                .min_size(Vec2::new(0.0, 28.0)),
                             )
                             .on_hover_text("隨機抽選一款未標記「已遊玩」的遊戲")
                             .clicked()
@@ -1526,66 +1813,74 @@ impl CheatGuiApp {
                     });
                 });
 
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("⚙ 引擎：").size(12.0).color(TEXT_MUTED));
-                    for f in [
-                        EngineFilter::All,
-                        EngineFilter::RmmvMz,
-                        EngineFilter::Rgss,
-                        EngineFilter::Tyrano,
-                        EngineFilter::FlashEs3,
-                        EngineFilter::Win32Wolf,
-                    ] {
-                        let selected = self.engine_filter == f;
-                        let btn = egui::Button::new(
-                            RichText::new(f.label()).size(12.5).color(if selected {
-                                Color32::WHITE
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        )
-                        .fill(if selected { ACCENT_BLUE } else { BG_CARD })
-                        .rounding(Rounding::same(14.0));
-                        if ui.add(btn).clicked() {
-                            self.engine_filter = f;
-                        }
+                // Row 2: Compact Unified Filter & Sort Bar (uniform 26px height, vertically centered)
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    // Engine ComboBox
+                    egui::ComboBox::from_id_salt("filter_engine_cb")
+                        .selected_text(format!("⚙ {}", self.engine_filter.label()))
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            for f in [
+                                EngineFilter::All,
+                                EngineFilter::RmmvMz,
+                                EngineFilter::Rgss,
+                                EngineFilter::Tyrano,
+                                EngineFilter::FlashEs3,
+                                EngineFilter::Win32Wolf,
+                            ] {
+                                ui.selectable_value(&mut self.engine_filter, f, f.label());
+                            }
+                        });
+
+                    // Source ComboBox
+                    egui::ComboBox::from_id_salt("filter_source_cb")
+                        .selected_text(format!("🌐 {}", self.source_filter.label()))
+                        .width(98.0)
+                        .show_ui(ui, |ui| {
+                            for sf in [
+                                SourceFilter::All,
+                                SourceFilter::DLsite,
+                                SourceFilter::Steam,
+                                SourceFilter::P072,
+                                SourceFilter::Other,
+                            ] {
+                                ui.selectable_value(&mut self.source_filter, sf, sf.label());
+                            }
+                        });
+
+                    // Library ComboBox (only when >= 2 databases exist)
+                    if self.library_roots.len() > 1 {
+                        let cur_lib_lbl = self
+                            .selected_library_filter
+                            .as_ref()
+                            .map(|p| library_display_name(p))
+                            .unwrap_or_else(|| "全部資料庫".to_string());
+                        let roots_clone = self.library_roots.clone();
+                        egui::ComboBox::from_id_salt("filter_library_cb")
+                            .selected_text(format!("📚 {cur_lib_lbl}"))
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.selected_library_filter,
+                                    None,
+                                    "全部資料庫",
+                                );
+                                for root in roots_clone {
+                                    let lbl = library_display_name(&root);
+                                    ui.selectable_value(
+                                        &mut self.selected_library_filter,
+                                        Some(root),
+                                        lbl,
+                                    );
+                                }
+                            });
                     }
 
-                    ui.add_space(10.0);
                     ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("🌐 來源：").size(12.0).color(TEXT_MUTED));
-                    for sf in [
-                        SourceFilter::All,
-                        SourceFilter::DLsite,
-                        SourceFilter::Steam,
-                        SourceFilter::P072,
-                        SourceFilter::Other,
-                    ] {
-                        let selected = self.source_filter == sf;
-                        let btn = egui::Button::new(
-                            RichText::new(sf.label()).size(12.5).color(if selected {
-                                Color32::WHITE
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        )
-                        .fill(if selected {
-                            Color32::from_rgb(79, 70, 229)
-                        } else {
-                            BG_CARD
-                        })
-                        .rounding(Rounding::same(14.0));
-                        if ui.add(btn).clicked() {
-                            self.source_filter = sf;
-                        }
-                    }
 
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("🎮 進度：").size(12.0).color(TEXT_MUTED));
+                    // Progress quick toggle pills
                     for pf in [
                         PlayedFilter::All,
                         PlayedFilter::Unplayed,
@@ -1595,75 +1890,58 @@ impl CheatGuiApp {
                         let fill = if selected {
                             match pf {
                                 PlayedFilter::Played => PLAYED_GOLD,
-                                PlayedFilter::Unplayed => Color32::from_rgb(16, 185, 129),
+                                PlayedFilter::Unplayed => Color32::from_rgb(22, 163, 74),
                                 PlayedFilter::All => ACCENT_BLUE,
                             }
                         } else {
                             BG_CARD
                         };
                         let btn = egui::Button::new(
-                            RichText::new(pf.label()).size(12.5).color(if selected {
+                            RichText::new(pf.label()).size(12.0).color(if selected {
                                 Color32::WHITE
                             } else {
                                 TEXT_MUTED
                             }),
                         )
                         .fill(fill)
-                        .rounding(Rounding::same(14.0));
+                        .min_size(Vec2::new(0.0, 26.0));
                         if ui.add(btn).clicked() {
                             self.played_filter = pf;
                         }
                     }
-                });
 
-                // Sort order row
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("↕ 排序：").size(12.0).color(TEXT_MUTED));
-                    for sb in [
-                        GameSortBy::DateAdded,
-                        GameSortBy::LastPlayed,
-                        GameSortBy::Name,
-                        GameSortBy::ReleaseDate,
-                    ] {
-                        let selected = self.sort_by == sb;
-                        let btn = egui::Button::new(
-                            RichText::new(sb.label()).size(12.5).color(if selected {
-                                Color32::WHITE
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        )
-                        .fill(if selected {
-                            Color32::from_rgb(14, 116, 144)
-                        } else {
-                            BG_CARD
-                        })
-                        .rounding(Rounding::same(14.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_text("點擊切換排序依據；再次點擊可反轉升降冪")
-                            .clicked()
-                        {
-                            if self.sort_by == sb {
-                                self.sort_asc = !self.sort_asc;
-                            } else {
-                                self.sort_by = sb;
-                                self.sort_asc = sb.default_asc();
+                    ui.separator();
+
+                    // Sort ComboBox + Direction Toggle
+                    let prev_sort = self.sort_by;
+                    egui::ComboBox::from_id_salt("sort_by_cb")
+                        .selected_text(format!("↕ {}", self.sort_by.label()))
+                        .width(116.0)
+                        .show_ui(ui, |ui| {
+                            for sb in [
+                                GameSortBy::DateAdded,
+                                GameSortBy::LastPlayed,
+                                GameSortBy::Name,
+                                GameSortBy::ReleaseDate,
+                            ] {
+                                ui.selectable_value(&mut self.sort_by, sb, sb.label());
                             }
-                            save_sort_pref(self.sort_by.as_key(), self.sort_asc);
-                        }
+                        });
+                    if self.sort_by != prev_sort {
+                        self.sort_asc = self.sort_by.default_asc();
+                        save_sort_pref(self.sort_by.as_key(), self.sort_asc);
                     }
 
-                    let dir_btn = egui::Button::new(
-                        RichText::new(self.sort_by.dir_label(self.sort_asc))
-                            .size(12.0)
-                            .color(STEAM_BLUE),
-                    )
-                    .fill(BG_CARD)
-                    .rounding(Rounding::same(12.0));
                     if ui
-                        .add(dir_btn)
+                        .add(
+                            egui::Button::new(
+                                RichText::new(self.sort_by.dir_label(self.sort_asc))
+                                    .size(12.0)
+                                    .color(STEAM_BLUE),
+                            )
+                            .fill(BG_CARD)
+                            .min_size(Vec2::new(0.0, 26.0)),
+                        )
                         .on_hover_text("切換升冪 / 降冪排列方向")
                         .clicked()
                     {
@@ -1675,8 +1953,9 @@ impl CheatGuiApp {
                         || self.release_date_progress.is_some()
                     {
                         if let Some((done, total)) = self.release_date_progress {
+                            ui.spinner();
                             ui.label(
-                                RichText::new(format!("⏳ 補抓上市日中 ({done}/{total})..."))
+                                RichText::new(format!("補抓上市日 ({done}/{total})"))
                                     .size(12.0)
                                     .color(STEAM_BLUE),
                             );
@@ -1690,8 +1969,8 @@ impl CheatGuiApp {
                                                 .size(12.0)
                                                 .color(Color32::WHITE),
                                         )
-                                        .fill(Color32::from_rgb(13, 148, 136))
-                                        .rounding(Rounding::same(12.0)),
+                                        .fill(ACCENT_BLUE)
+                                        .min_size(Vec2::new(0.0, 26.0)),
                                     )
                                     .on_hover_text(
                                         "從 DLsite / 072Project / Steam 背景批次補抓缺少的上市日期",
@@ -1702,195 +1981,198 @@ impl CheatGuiApp {
                             }
                         }
                     }
+
+                    if filters_active
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("↺ 重設篩選")
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(251, 191, 36)),
+                                )
+                                .fill(Color32::from_rgb(55, 42, 24))
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_text("清除搜尋關鍵字、引擎、來源、進度、資料庫與標籤篩選")
+                            .clicked()
+                    {
+                        self.clear_all_filters();
+                    }
                 });
 
-                // Library Database filter row (shown when >= 2 databases exist)
-                if self.library_roots.len() > 1 {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("📚 資料庫：").size(12.0).color(TEXT_MUTED));
-                        let all_selected = self.selected_library_filter.is_none();
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("全部資料庫").size(12.0).color(
-                                    if all_selected {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT_MUTED
-                                    },
-                                ))
-                                .fill(if all_selected { ACCENT_BLUE } else { BG_CARD })
-                                .rounding(Rounding::same(12.0)),
-                            )
-                            .clicked()
-                        {
-                            self.selected_library_filter = None;
-                        }
-                        let roots_clone = self.library_roots.clone();
-                        for root in roots_clone {
-                            let is_sel = self
-                                .selected_library_filter
-                                .as_ref()
-                                .is_some_and(|s| s == &root);
-                            let name = library_display_name(&root);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(&name).size(12.0).color(if is_sel {
-                                            Color32::WHITE
-                                        } else {
-                                            TEXT_MUTED
-                                        }),
-                                    )
-                                    .fill(if is_sel {
-                                        Color32::from_rgb(2, 132, 199)
-                                    } else {
-                                        BG_CARD
-                                    })
-                                    .rounding(Rounding::same(12.0)),
-                                )
-                                .on_hover_text(root.display().to_string())
-                                .clicked()
-                            {
-                                self.selected_library_filter = Some(root);
-                            }
-                        }
-                    });
-                }
-
-                // Tag filter row (collapsed by default: show top/popular tags + expand toggle)
-                if !self.cached_all_tags.is_empty() {
-                    const COLLAPSED_LIMIT: usize = 12;
+                // Row 3: Tag filter row (excludes PLAYED_TAG to avoid conflict with Progress filter; height-bounded when expanded)
+                let regular_all_tags: Vec<(String, usize)> = self
+                    .cached_all_tags
+                    .iter()
+                    .filter(|(t, _)| !t.eq_ignore_ascii_case(PLAYED_TAG))
+                    .cloned()
+                    .collect();
+                if !regular_all_tags.is_empty() {
+                    const COLLAPSED_LIMIT: usize = 10;
                     let mut visible_tags: Vec<(String, usize)> = Vec::new();
                     let mut hidden_count: usize = 0;
 
                     if self.tags_expanded {
-                        visible_tags = self.cached_all_tags.clone();
+                        visible_tags = regular_all_tags;
                     } else {
-                        for (idx_t, (tag, count)) in self.cached_all_tags.iter().enumerate() {
-                            let is_selected = self.selected_tags.contains(tag);
-                            let is_popular = idx_t < COLLAPSED_LIMIT && *count >= 3;
+                        for (idx_t, (tag, count)) in regular_all_tags.into_iter().enumerate() {
+                            let is_selected = self.selected_tags.contains(&tag);
+                            let is_popular = idx_t < COLLAPSED_LIMIT && count >= 3;
                             if is_selected || is_popular || (visible_tags.len() < 8 && idx_t < 8) {
-                                visible_tags.push((tag.clone(), *count));
+                                visible_tags.push((tag, count));
                             } else {
                                 hidden_count += 1;
                             }
                         }
                     }
 
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("🏷 標籤：").size(12.0).color(TEXT_MUTED));
-                        let all_active = self.selected_tags.is_empty();
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("全部").size(12.0).color(
-                                    if all_active {
+                    ui.add_space(5.0);
+                    let render_tag_bar =
+                        |ui: &mut egui::Ui,
+                         selected_tags: &mut BTreeSet<String>,
+                         tags_expanded: &mut bool| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("🏷").size(12.0).color(TEXT_MUTED));
+                                let all_active = selected_tags.is_empty();
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("全部").size(11.5).color(
+                                            if all_active {
+                                                Color32::WHITE
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        ))
+                                        .fill(if all_active { ACCENT_BLUE } else { BG_CARD })
+                                        .rounding(Rounding::same(11.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    selected_tags.clear();
+                                }
+                                for (tag, count) in &visible_tags {
+                                    let active = selected_tags.contains(tag);
+                                    let fill_col = if active {
+                                        ACCENT_BLUE
+                                    } else {
+                                        Color32::from_rgb(30, 44, 60)
+                                    };
+                                    let txt_col = if active {
                                         Color32::WHITE
                                     } else {
-                                        TEXT_MUTED
-                                    },
-                                ))
-                                .fill(if all_active {
-                                    Color32::from_rgb(13, 148, 136)
-                                } else {
-                                    BG_CARD
-                                })
-                                .rounding(Rounding::same(12.0)),
-                            )
-                            .clicked()
-                        {
-                            self.selected_tags.clear();
-                        }
-                        for (tag, count) in visible_tags {
-                            let active = self.selected_tags.contains(&tag);
-                            let is_played_tag = tag.eq_ignore_ascii_case(PLAYED_TAG);
-                            let label = if is_played_tag {
-                                format!("★ {tag} ({count})")
-                            } else {
-                                format!("#{tag} ({count})")
-                            };
-                            let fill_col = if is_played_tag {
-                                if active {
-                                    PLAYED_GOLD
-                                } else {
-                                    PLAYED_GOLD_BG
+                                        Color32::from_rgb(186, 230, 253)
+                                    };
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("#{tag} ({count})"))
+                                                    .size(11.5)
+                                                    .color(txt_col),
+                                            )
+                                            .fill(fill_col)
+                                            .rounding(Rounding::same(11.0)),
+                                        )
+                                        .on_hover_text(
+                                            "左鍵：複選／取消篩選\n右鍵：直接跳選為單一標籤",
+                                        );
+                                    if resp.secondary_clicked() {
+                                        selected_tags.clear();
+                                        selected_tags.insert(tag.clone());
+                                    } else if resp.clicked() {
+                                        if active {
+                                            selected_tags.remove(tag);
+                                        } else {
+                                            selected_tags.insert(tag.clone());
+                                        }
+                                    }
                                 }
-                            } else if active {
-                                Color32::from_rgb(13, 148, 136)
-                            } else {
-                                Color32::from_rgb(30, 46, 62)
-                            };
-                            let txt_col = if active || is_played_tag {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(186, 230, 253)
-                            };
-                            let resp = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(label).size(12.0).color(txt_col),
-                                    )
-                                    .fill(fill_col)
-                                    .rounding(Rounding::same(12.0)),
-                                )
-                                .on_hover_text("左鍵：複選／取消篩選\n右鍵：直接跳選為單一標籤");
-                            if resp.secondary_clicked() {
-                                self.selected_tags.clear();
-                                self.selected_tags.insert(tag);
-                            } else if resp.clicked() {
-                                if active {
-                                    self.selected_tags.remove(&tag);
-                                } else {
-                                    self.selected_tags.insert(tag);
-                                }
-                            }
-                        }
 
-                        if !self.tags_expanded && hidden_count > 0 {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("▼ 展開較少標籤 (+{hidden_count})"))
-                                            .size(12.0)
-                                            .color(STEAM_BLUE),
-                                    )
-                                    .fill(BG_CARD)
-                                    .rounding(Rounding::same(12.0)),
-                                )
-                                .clicked()
-                            {
-                                self.tags_expanded = true;
-                            }
-                        } else if self.tags_expanded
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("▲ 收合標籤").size(12.0).color(STEAM_BLUE),
-                                    )
-                                    .fill(BG_CARD)
-                                    .rounding(Rounding::same(12.0)),
-                                )
-                                .clicked()
-                        {
-                            self.tags_expanded = false;
-                        }
-                    });
+                                if !*tags_expanded && hidden_count > 0 {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("▼ 更多 (+{hidden_count})"))
+                                                    .size(11.5)
+                                                    .color(STEAM_BLUE),
+                                            )
+                                            .fill(BG_CARD)
+                                            .rounding(Rounding::same(11.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *tags_expanded = true;
+                                    }
+                                } else if *tags_expanded
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("▲ 收合")
+                                                    .size(11.5)
+                                                    .color(STEAM_BLUE),
+                                            )
+                                            .fill(BG_CARD)
+                                            .rounding(Rounding::same(11.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    *tags_expanded = false;
+                                }
+                            });
+                        };
+
+                    if self.tags_expanded {
+                        ScrollArea::vertical()
+                            .id_salt("expanded_tags_scroll")
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                render_tag_bar(
+                                    ui,
+                                    &mut self.selected_tags,
+                                    &mut self.tags_expanded,
+                                );
+                            });
+                    } else {
+                        render_tag_bar(ui, &mut self.selected_tags, &mut self.tags_expanded);
+                    }
                 }
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_DARK).inner_margin(Margin::same(16.0)))
+            .frame(Frame::none().fill(BG_DARK).inner_margin(Margin::same(14.0)))
             .show(ctx, |ui| {
                 self.ensure_gallery_cache();
                 if self.cached_filtered_indices.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        let empty_msg = if self.is_scanning && self.games.is_empty() {
-                            "⏳ 正在背景掃描遊戲資料庫，請稍候..."
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.35);
+                        if self.is_scanning && self.games.is_empty() {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("正在背景掃描遊戲資料庫，請稍候...")
+                                    .size(15.0)
+                                    .color(TEXT_MUTED),
+                            );
                         } else {
-                            "找不到符合條件的遊戲"
-                        };
-                        ui.label(RichText::new(empty_msg).size(16.0).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new("找不到符合條件的遊戲")
+                                    .size(16.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            if self.has_active_filters() {
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("↺ 清除全部篩選").color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_BLUE),
+                                    )
+                                    .clicked()
+                                {
+                                    self.clear_all_filters();
+                                }
+                            }
+                        }
                     });
                     return;
                 }
@@ -1931,6 +2213,7 @@ impl CheatGuiApp {
                                         Vec2::new(card_w, card_h),
                                         Sense::click(),
                                     );
+                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     let tex = {
                                         let g = &self.games[idx];
                                         let gname = g.name.clone();
@@ -1943,7 +2226,7 @@ impl CheatGuiApp {
                                     let engine = g.engine.as_str();
                                     let hook_installed = g.hook_installed;
                                     let save_cnt = g.save_files.len();
-                                    let (display_name, _rj) =
+                                    let (display_name, primary_code) =
                                         get_game_display_info(gname, &self.metadata);
                                     let gtags = get_game_tags_slice(gname, &self.metadata);
                                     let is_played =
@@ -1954,12 +2237,9 @@ impl CheatGuiApp {
                                     // Background card
                                     painter.rect_filled(rect, Rounding::same(8.0), BG_CARD);
 
-                                    // Cover image (subtle dim tint for already-played games)
+                                    // Cover image with aspect-ratio-preserving center crop (object-fit: cover)
                                     if let Some(t) = &tex {
-                                        let uv = egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        );
+                                        let uv = aspect_cover_uv(t.size_vec2(), rect.size());
                                         let tint = if is_played {
                                             Color32::from_rgb(185, 192, 204)
                                         } else {
@@ -1967,18 +2247,24 @@ impl CheatGuiApp {
                                         };
                                         painter.image(t.id(), rect, uv, tint);
                                     } else {
-                                        painter.text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            &display_name,
-                                            egui::FontId::proportional(14.0),
+                                        let mut job = egui::text::LayoutJob::simple(
+                                            display_name.clone(),
+                                            egui::FontId::proportional(13.5),
                                             TEXT_MUTED,
+                                            card_w - 24.0,
                                         );
+                                        job.wrap.max_rows = 2;
+                                        let galley = painter.layout_job(job);
+                                        let text_pos = egui::pos2(
+                                            rect.center().x - galley.size().x * 0.5,
+                                            rect.center().y - galley.size().y * 0.5 - 12.0,
+                                        );
+                                        painter.galley(text_pos, galley, TEXT_MUTED);
                                     }
 
                                     // Bottom gradient scrim
                                     let scrim_rect = egui::Rect::from_min_max(
-                                        egui::pos2(rect.left(), rect.bottom() - 44.0),
+                                        egui::pos2(rect.left(), rect.bottom() - 40.0),
                                         rect.max,
                                     );
                                     painter.rect_filled(
@@ -1989,51 +2275,97 @@ impl CheatGuiApp {
                                             sw: 8.0,
                                             se: 8.0,
                                         },
-                                        Color32::from_rgba_unmultiplied(11, 15, 22, 215),
+                                        Color32::from_rgba_unmultiplied(11, 15, 22, 220),
                                     );
 
-                                    // Title text (clipped)
-                                    let title_str = truncate_chars(&display_name, 22);
-                                    painter.text(
-                                        egui::pos2(rect.left() + 10.0, rect.bottom() - 22.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        title_str,
-                                        egui::FontId::proportional(13.5),
+                                    // Save count tucked neatly on the right of the bottom scrim
+                                    let save_reserved = if save_cnt > 0 {
+                                        let stxt = format!("💾 {save_cnt}");
+                                        let sgalley = painter.layout_no_wrap(
+                                            stxt,
+                                            egui::FontId::proportional(11.0),
+                                            STEAM_BLUE,
+                                        );
+                                        let sw = sgalley.size().x;
+                                        let spos = egui::pos2(
+                                            rect.right() - sw - 10.0,
+                                            scrim_rect.center().y - sgalley.size().y * 0.5,
+                                        );
+                                        painter.galley(spos, sgalley, STEAM_BLUE);
+                                        sw + 16.0
+                                    } else {
+                                        0.0
+                                    };
+
+                                    // Title text truncated precisely to available pixel width
+                                    let title_max_w = (card_w - 20.0 - save_reserved).max(80.0);
+                                    let mut title_job = egui::text::LayoutJob::simple_singleline(
+                                        display_name.clone(),
+                                        egui::FontId::proportional(13.0),
+                                        TEXT_MAIN,
+                                    );
+                                    title_job.wrap.max_width = title_max_w;
+                                    title_job.wrap.max_rows = 1;
+                                    title_job.wrap.break_anywhere = true;
+                                    let title_galley = painter.layout_job(title_job);
+                                    painter.galley(
+                                        egui::pos2(
+                                            rect.left() + 10.0,
+                                            scrim_rect.center().y - title_galley.size().y * 0.5,
+                                        ),
+                                        title_galley,
                                         TEXT_MAIN,
                                     );
 
-                                    // Engine + Hook badge top-right
+                                    // Engine + Hook badge top-right (measured exact pixel width)
+                                    let short_eng = match engine {
+                                        "TyranoScript" => "Tyrano",
+                                        "Clickteam_Win32" => "Win32",
+                                        "Flash_SOL" => "Flash",
+                                        "Unity_ES3" => "ES3",
+                                        other => other,
+                                    };
                                     let badge_text = if hook_installed {
-                                        format!("{engine} • F10")
+                                        format!("{short_eng} • F10")
                                     } else {
-                                        engine.to_string()
+                                        short_eng.to_string()
                                     };
                                     let badge_bg = if hook_installed {
-                                        Color32::from_rgba_unmultiplied(22, 163, 74, 220)
+                                        Color32::from_rgba_unmultiplied(22, 163, 74, 225)
                                     } else {
                                         Color32::from_rgba_unmultiplied(15, 23, 42, 210)
                                     };
-                                    let badge_w =
-                                        (badge_text.len() as f32 * 7.2 + 14.0).clamp(52.0, 130.0);
+                                    let badge_galley = painter.layout_no_wrap(
+                                        badge_text,
+                                        egui::FontId::proportional(10.5),
+                                        Color32::WHITE,
+                                    );
+                                    let badge_w = badge_galley.size().x + 12.0;
                                     let badge_rect = egui::Rect::from_min_size(
                                         egui::pos2(rect.right() - badge_w - 8.0, rect.top() + 8.0),
-                                        Vec2::new(badge_w, 20.0),
+                                        Vec2::new(badge_w, 19.0),
                                     );
                                     painter.rect_filled(badge_rect, Rounding::same(4.0), badge_bg);
-                                    painter.text(
-                                        badge_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        badge_text,
-                                        egui::FontId::proportional(11.0),
+                                    painter.galley(
+                                        egui::pos2(
+                                            badge_rect.center().x - badge_galley.size().x * 0.5,
+                                            badge_rect.center().y - badge_galley.size().y * 0.5,
+                                        ),
+                                        badge_galley,
                                         Color32::WHITE,
                                     );
 
-                                    // Top-left badges: unique gold "★ 已遊玩" + save count
-                                    let mut left_y = rect.top() + 8.0;
+                                    // Top-left badge: only gold "★ 已遊玩" (zero collision with top-right)
                                     if is_played {
+                                        let pgalley = painter.layout_no_wrap(
+                                            "★ 已遊玩".to_string(),
+                                            egui::FontId::proportional(10.5),
+                                            Color32::WHITE,
+                                        );
+                                        let pw = pgalley.size().x + 12.0;
                                         let prect = egui::Rect::from_min_size(
-                                            egui::pos2(rect.left() + 8.0, left_y),
-                                            Vec2::new(66.0, 21.0),
+                                            egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+                                            Vec2::new(pw, 19.0),
                                         );
                                         painter.rect_filled(
                                             prect,
@@ -2045,35 +2377,17 @@ impl CheatGuiApp {
                                             Rounding::same(5.0),
                                             Stroke::new(1.0, Color32::from_rgb(253, 224, 71)),
                                         );
-                                        painter.text(
-                                            prect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "★ 已遊玩",
-                                            egui::FontId::proportional(11.0),
-                                            Color32::WHITE,
-                                        );
-                                        left_y += 25.0;
-                                    }
-                                    if save_cnt > 0 {
-                                        let srect = egui::Rect::from_min_size(
-                                            egui::pos2(rect.left() + 8.0, left_y),
-                                            Vec2::new(56.0, 20.0),
-                                        );
-                                        painter.rect_filled(
-                                            srect,
-                                            Rounding::same(4.0),
-                                            Color32::from_rgba_unmultiplied(31, 111, 235, 220),
-                                        );
-                                        painter.text(
-                                            srect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            format!("💾 {save_cnt}"),
-                                            egui::FontId::proportional(11.0),
+                                        painter.galley(
+                                            egui::pos2(
+                                                prect.center().x - pgalley.size().x * 0.5,
+                                                prect.center().y - pgalley.size().y * 0.5,
+                                            ),
+                                            pgalley,
                                             Color32::WHITE,
                                         );
                                     }
 
-                                    // Tag pills above bottom scrim (up to 3, excluding 已遊玩 which has its own gold badge)
+                                    // Tag pills above bottom scrim (measured exact pixel width, up to 3)
                                     let regular_tags: Vec<&String> = gtags
                                         .iter()
                                         .filter(|t| !t.eq_ignore_ascii_case(PLAYED_TAG))
@@ -2081,32 +2395,46 @@ impl CheatGuiApp {
                                         .collect();
                                     if !regular_tags.is_empty() {
                                         let mut tx = rect.left() + 8.0;
-                                        let ty = rect.bottom() - 66.0;
+                                        let ty = rect.bottom() - 62.0;
                                         for tag in regular_tags {
-                                            let short_t = truncate_chars(tag, 8);
-                                            let pill_txt = format!("#{short_t}");
-                                            let pw = (pill_txt.chars().count() as f32 * 9.5 + 10.0)
-                                                .clamp(36.0, 96.0);
+                                            let pill_txt = format!("#{}", truncate_chars(tag, 8));
+                                            let tgalley = painter.layout_no_wrap(
+                                                pill_txt,
+                                                egui::FontId::proportional(10.0),
+                                                Color32::WHITE,
+                                            );
+                                            let pw = tgalley.size().x + 10.0;
                                             if tx + pw > rect.right() - 8.0 {
                                                 break;
                                             }
                                             let prect = egui::Rect::from_min_size(
                                                 egui::pos2(tx, ty),
-                                                Vec2::new(pw, 18.0),
+                                                Vec2::new(pw, 17.0),
                                             );
                                             painter.rect_filled(
                                                 prect,
-                                                Rounding::same(9.0),
-                                                Color32::from_rgba_unmultiplied(13, 148, 136, 220),
+                                                Rounding::same(8.0),
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 215),
                                             );
-                                            painter.text(
-                                                prect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                pill_txt,
-                                                egui::FontId::proportional(10.5),
+                                            painter.rect_stroke(
+                                                prect,
+                                                Rounding::same(8.0),
+                                                Stroke::new(
+                                                    0.8,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        102, 192, 244, 150,
+                                                    ),
+                                                ),
+                                            );
+                                            painter.galley(
+                                                egui::pos2(
+                                                    prect.center().x - tgalley.size().x * 0.5,
+                                                    prect.center().y - tgalley.size().y * 0.5,
+                                                ),
+                                                tgalley,
                                                 Color32::WHITE,
                                             );
-                                            tx += pw + 5.0;
+                                            tx += pw + 4.0;
                                         }
                                     }
 
@@ -2119,6 +2447,42 @@ impl CheatGuiApp {
                                         Stroke::new(1.0, Color32::from_rgb(48, 60, 77))
                                     };
                                     painter.rect_stroke(rect, Rounding::same(8.0), stroke);
+
+                                    let resp = resp.on_hover_ui(|ui| {
+                                        ui.label(
+                                            RichText::new(&display_name)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                        if !primary_code.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{primary_code}｜{engine}｜存檔 {save_cnt}"
+                                                ))
+                                                .size(11.5)
+                                                .color(STEAM_BLUE),
+                                            );
+                                        }
+                                        if !gtags.is_empty() {
+                                            ui.label(
+                                                RichText::new(
+                                                    gtags
+                                                        .iter()
+                                                        .take(8)
+                                                        .map(|t| format!("#{t}"))
+                                                        .collect::<Vec<_>>()
+                                                        .join(" "),
+                                                )
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new("左鍵開啟詳情｜右鍵更多操作")
+                                                .size(10.5)
+                                                .color(DISABLED_TEXT),
+                                        );
+                                    });
 
                                     if resp.clicked() {
                                         action_open = Some(idx);
@@ -2238,7 +2602,7 @@ impl CheatGuiApp {
                     }
                 }
                 if let Some(gname) = action_paste_cover {
-                    self.quick_paste_clipboard_cover(&gname);
+                    self.quick_paste_clipboard_cover(ctx, &gname);
                 }
                 if let Some(gname) = action_open_cover_modal {
                     self.open_cover_modal(gname);
@@ -2303,37 +2667,53 @@ impl CheatGuiApp {
                 });
             });
 
-        // Persistent Left Sidebar: always shows game cover, launch/folder actions, info & tags
+        // Persistent Left Sidebar: responsive width, rounded cover, aligned 2-col actions & info
+        let sidebar_w = if ctx.screen_rect().width() < 1100.0 {
+            282.0
+        } else {
+            312.0
+        };
         egui::SidePanel::left("detail_left_sidebar")
             .resizable(false)
-            .exact_width(316.0)
+            .exact_width(sidebar_w)
             .frame(
                 Frame::none()
                     .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(35, 45, 59)))
                     .inner_margin(Margin::same(14.0)),
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .id_salt("detail_left_scroll")
                     .show(ui, |ui| {
-                        // Cover preview
-                        let cover_size = Vec2::new(288.0, 180.0);
+                        let inner_w = ui.available_width();
+                        let cover_size = Vec2::new(inner_w, inner_w * (10.0 / 16.0));
                         if let Some(t) = &cover_tex {
-                            ui.image((t.id(), cover_size));
+                            let uv = aspect_cover_uv(t.size_vec2(), cover_size);
+                            ui.add(
+                                egui::Image::new((t.id(), cover_size))
+                                    .uv(uv)
+                                    .rounding(Rounding::same(6.0)),
+                            );
                         } else {
                             let (rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
                             ui.painter().rect_filled(rect, Rounding::same(6.0), BG_CARD);
+                            let placeholder = if game.cover_path.is_some() {
+                                "⏳ 載入封面中..."
+                            } else {
+                                "尚無封面圖片"
+                            };
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "載入封面中...",
+                                placeholder,
                                 egui::FontId::proportional(13.0),
                                 TEXT_MUTED,
                             );
                         }
 
                         ui.add_space(10.0);
-                        // Primary big launch button
+                        // Primary big launch button (uses available_width so scrollbar never clips it)
                         let (launch_txt, launch_fill) = if has_exe {
                             ("🚀 啟動遊戲", Color32::from_rgb(22, 163, 74))
                         } else {
@@ -2343,69 +2723,103 @@ impl CheatGuiApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(launch_txt)
-                                        .size(16.0)
+                                        .size(15.5)
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
                                 .fill(launch_fill)
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(288.0, 38.0)),
+                                .min_size(Vec2::new(inner_w, 38.0)),
                             )
                             .clicked()
                         {
                             self.launch_game_at(idx);
                         }
 
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("📂 開啟資料夾").clicked() {
-                                self.status_toast = Self::open_game_folder(&game.folder);
-                            }
-                            if ui.button("📂 指定啟動檔").clicked() {
-                                self.pick_exe_for_game(idx);
-                            }
-                            if ui.button("🖼 更換封面").clicked() {
-                                self.open_cover_modal(game.name.clone());
-                            }
-                            if ui.button("✏ 編輯資訊").clicked() {
-                                self.open_meta_modal(game.name.clone());
-                            }
-                            let store_urls = get_game_store_urls(&game.name, &self.metadata);
-                            if store_urls.is_empty() {
-                                ui.add_enabled(false, egui::Button::new("🔒 無商店頁面"));
-                            } else {
-                                if ui.button("🌐 開啟商店頁面").clicked() {
-                                    self.trigger_open_store(&game.name);
-                                }
-                                let fetch_btn = egui::Button::new(
-                                    RichText::new(if self.is_full_fetching {
-                                        "⏳ 抓取中..."
-                                    } else {
-                                        "⚡ 一鍵抓全部"
-                                    })
-                                    .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(13, 148, 136));
+                        ui.add_space(8.0);
+                        let half_w = ((inner_w - 8.0) * 0.5).max(100.0);
+                        let store_urls = get_game_store_urls(&game.name, &self.metadata);
+                        egui::Grid::new("detail_actions_grid")
+                            .num_columns(2)
+                            .spacing(Vec2::new(8.0, 6.0))
+                            .show(ui, |ui| {
                                 if ui
-                                    .add_enabled(!self.is_full_fetching, fetch_btn)
-                                    .on_hover_text(
-                                        "一鍵抓取封面、標籤、標題與上市日（DLsite 優先）",
-                                    )
+                                    .add_sized([half_w, 28.0], egui::Button::new("📂 開啟資料夾"))
                                     .clicked()
                                 {
-                                    let (_, rj, ra) =
-                                        get_game_full_info(&game.name, &self.metadata);
-                                    let sid = get_game_steam_id(&game.name, &self.metadata);
-                                    self.start_full_store_fetch(
-                                        ctx,
-                                        game.name.clone(),
-                                        rj,
-                                        ra,
-                                        sid,
-                                    );
+                                    self.status_toast = Self::open_game_folder(&game.folder);
                                 }
-                            }
-                        });
+                                if ui
+                                    .add_sized([half_w, 28.0], egui::Button::new("📂 指定啟動檔"))
+                                    .clicked()
+                                {
+                                    self.pick_exe_for_game(idx);
+                                }
+                                ui.end_row();
+
+                                if ui
+                                    .add_sized([half_w, 28.0], egui::Button::new("🖼 更換封面"))
+                                    .clicked()
+                                {
+                                    self.open_cover_modal(game.name.clone());
+                                }
+                                if ui
+                                    .add_sized([half_w, 28.0], egui::Button::new("✏ 編輯資訊"))
+                                    .clicked()
+                                {
+                                    self.open_meta_modal(game.name.clone());
+                                }
+                                ui.end_row();
+
+                                if store_urls.is_empty() {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("🔒 無商店頁面")
+                                            .min_size(Vec2::new(half_w, 28.0)),
+                                    );
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("🔒 無編號")
+                                            .min_size(Vec2::new(half_w, 28.0)),
+                                    );
+                                } else {
+                                    if ui
+                                        .add_sized([half_w, 28.0], egui::Button::new("🌐 商店頁面"))
+                                        .clicked()
+                                    {
+                                        self.trigger_open_store(&game.name);
+                                    }
+                                    let fetch_btn = egui::Button::new(
+                                        RichText::new(if self.is_full_fetching {
+                                            "⏳ 抓取中..."
+                                        } else {
+                                            "⚡ 一鍵抓全部"
+                                        })
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_BLUE)
+                                    .min_size(Vec2::new(half_w, 28.0));
+                                    if ui
+                                        .add_enabled(!self.is_full_fetching, fetch_btn)
+                                        .on_hover_text(
+                                            "一鍵抓取封面、標籤、標題與上市日（DLsite 優先）",
+                                        )
+                                        .clicked()
+                                    {
+                                        let (_, rj, ra) =
+                                            get_game_full_info(&game.name, &self.metadata);
+                                        let sid = get_game_steam_id(&game.name, &self.metadata);
+                                        self.start_full_store_fetch(
+                                            ctx,
+                                            game.name.clone(),
+                                            rj,
+                                            ra,
+                                            sid,
+                                        );
+                                    }
+                                }
+                                ui.end_row();
+                            });
 
                         ui.add_space(10.0);
                         ui.separator();
@@ -2597,26 +3011,26 @@ impl CheatGuiApp {
                         (
                             DetailTab::LiveHook,
                             if game.hook_supported {
-                                "🎮 1. 即時遊戲內外掛 (F10)"
+                                "🎮 即時外掛 (F10)"
                             } else {
-                                "🔒 1. 即時遊戲內外掛 (不支援)"
+                                "🔒 即時外掛 (不支援)"
                             },
                             game.hook_supported,
                         ),
                         (
                             DetailTab::SaveEditor,
                             if save_supported {
-                                "💾 2. 萬用存檔修改器"
+                                if self.save_dirty {
+                                    "💾 存檔修改 ●"
+                                } else {
+                                    "💾 存檔修改"
+                                }
                             } else {
-                                "🔒 2. 萬用存檔修改器 (不支援)"
+                                "🔒 存檔修改 (不支援)"
                             },
                             save_supported,
                         ),
-                        (
-                            DetailTab::MemoryScanner,
-                            "🧠 3. 即時記憶體掃描與鎖定器",
-                            true,
-                        ),
+                        (DetailTab::MemoryScanner, "🧠 記憶體掃描", true),
                     ];
                     for (tab, label, supported) in tabs {
                         let active = self.detail_tab == tab;
@@ -2968,12 +3382,15 @@ impl CheatGuiApp {
             }
 
             if self.save_editor.is_some() {
+                let (save_lbl, save_fill) = if self.save_dirty {
+                    ("💾 寫入存檔 ● 未儲存", Color32::from_rgb(217, 119, 6))
+                } else {
+                    ("💾 寫入存檔 (自動備份)", Color32::from_rgb(22, 163, 74))
+                };
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new("💾 寫入存檔 (自動備份)").color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(22, 163, 74)),
+                        egui::Button::new(RichText::new(save_lbl).color(Color32::WHITE))
+                            .fill(save_fill),
                     )
                     .clicked()
                 {
@@ -2986,7 +3403,10 @@ impl CheatGuiApp {
                         None => return,
                     };
                     match res {
-                        Ok(p) => self.status_toast = format!("✅ 已備份並儲存: {}", p.display()),
+                        Ok(p) => {
+                            self.save_dirty = false;
+                            self.status_toast = format!("✅ 已備份並儲存: {}", p.display());
+                        }
                         Err(e) => self.status_toast = format!("❌ 儲存失敗: {e}"),
                     }
                 }
@@ -3052,6 +3472,7 @@ impl CheatGuiApp {
                     _ => {}
                 }
                 self.save_gold_input = "9999999".to_string();
+                self.save_dirty = true;
                 self.status_toast = "已設定金錢 = 9,999,999 (記得點擊「寫入存檔」)".to_string();
             }
             if ui.button("💪 全員 Lv99 滿屬性").clicked() {
@@ -3060,6 +3481,9 @@ impl CheatGuiApp {
                     Some(ActiveSaveEditor::Rgss(e)) => e.max_all_actors(99, 500),
                     _ => 0,
                 };
+                if n > 0 {
+                    self.save_dirty = true;
+                }
                 self.status_toast = format!("已強化 {n} 位角色至 Lv99 + 屬性滿值");
             }
             if ui.button("🎒 全道具/裝備 x99").clicked() {
@@ -3068,6 +3492,9 @@ impl CheatGuiApp {
                     Some(ActiveSaveEditor::Rgss(e)) => e.give_all_items(99),
                     _ => 0,
                 };
+                if n > 0 {
+                    self.save_dirty = true;
+                }
                 self.status_toast = format!("已給予 {n} 項道具/裝備 x99");
             }
             if ui.button("🖼 解鎖 CG/回想開關").clicked() {
@@ -3076,6 +3503,9 @@ impl CheatGuiApp {
                     Some(ActiveSaveEditor::Rgss(e)) => e.unlock_cg_switches(false),
                     _ => 0,
                 };
+                if n > 0 {
+                    self.save_dirty = true;
+                }
                 self.status_toast = format!("已開啟 {n} 個 CG/回想相關開關");
             }
         });
@@ -3120,6 +3550,7 @@ impl CheatGuiApp {
                                 Some(ActiveSaveEditor::Rgss(e)) => e.set_gold(v),
                                 _ => {}
                             }
+                            self.save_dirty = true;
                             self.status_toast = format!("已更新金錢為 {v}");
                         }
                     }
@@ -3207,6 +3638,7 @@ impl CheatGuiApp {
                                 }
                                 _ => {}
                             }
+                            self.save_dirty = true;
                             self.status_toast =
                                 format!("已修改變數 #{vid} = {}", self.edit_var_val);
                         }
@@ -3309,6 +3741,7 @@ impl CheatGuiApp {
                         Some(ActiveSaveEditor::Rgss(e)) => e.set_switch(sid, val),
                         _ => {}
                     }
+                    self.save_dirty = true;
                     self.status_toast =
                         format!("已切換開關 #{sid} -> {}", if val { "ON" } else { "OFF" });
                 }
@@ -3353,6 +3786,7 @@ impl CheatGuiApp {
                                     }
                                     _ => {}
                                 }
+                                self.save_dirty = true;
                                 self.status_toast = format!("已設定道具 #{iid} 數量 = {cnt}");
                             }
                         }
@@ -3414,18 +3848,27 @@ impl CheatGuiApp {
                         .clicked() =>
                 {
                     let n = e.unlock_all_lostlife();
+                    if n > 0 {
+                        self.save_dirty = true;
+                    }
                     self.status_toast = format!("✅ 已解鎖 {n} 項 LostLife 欄位 (記得寫入存檔)");
                 }
                 Some(ActiveSaveEditor::Tyrano(e))
                     if ui.button("✨ 一鍵滿金錢 / 好感 / 等級").clicked() =>
                 {
                     let n = e.apply_max_cheats();
+                    if n > 0 {
+                        self.save_dirty = true;
+                    }
                     self.status_toast = format!("✅ 已套用 {n} 項 Tyrano 預設強化");
                 }
                 Some(ActiveSaveEditor::Es3(e))
                     if ui.button("✨ 一鍵解鎖全部 CG / 旗標").clicked() =>
                 {
                     let n = e.unlock_all_flags();
+                    if n > 0 {
+                        self.save_dirty = true;
+                    }
                     self.status_toast = format!("✅ 已解鎖 {n} 個 EasySave3 旗標");
                 }
                 _ => {}
@@ -3442,23 +3885,62 @@ impl CheatGuiApp {
                         Some(ActiveSaveEditor::Es3(e)) => e.set_entry(&key, &self.edit_kv_val),
                         _ => {}
                     }
-                    self.status_toast = format!("已更新 {key} = {}", self.edit_kv_val);
+                    self.save_dirty = true;
+                    self.status_toast =
+                        format!("✅ 已更新 {key} = {}（記得按寫入存檔）", self.edit_kv_val);
                 }
             }
         });
 
         ui.add_space(6.0);
-        let entries: Vec<(String, String)> = match self.save_editor.as_ref() {
+        ui.horizontal(|ui| {
+            ui.label("🔍 搜尋欄位：");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.save_kv_search)
+                    .hint_text("輸入鍵名或數值關鍵字...")
+                    .desired_width(220.0),
+            );
+            if !self.save_kv_search.is_empty() && ui.small_button("✕").clicked() {
+                self.save_kv_search.clear();
+            }
+        });
+
+        ui.add_space(4.0);
+        let kv_q = self.save_kv_search.trim().to_lowercase();
+        // (key, display_value, editable_raw_value, is_scalar_editable)
+        let entries: Vec<(String, String, String, bool)> = match self.save_editor.as_ref() {
             Some(ActiveSaveEditor::Sol(e)) => e
                 .data
                 .iter()
-                .map(|(k, v)| (k.clone(), v.display_compact()))
+                .map(|(k, v)| {
+                    let s = v.display_compact();
+                    (k.clone(), s.clone(), s, v.is_scalar())
+                })
+                .filter(|(k, d, _, _)| {
+                    kv_q.is_empty()
+                        || k.to_lowercase().contains(&kv_q)
+                        || d.to_lowercase().contains(&kv_q)
+                })
                 .collect(),
-            Some(ActiveSaveEditor::Tyrano(e)) => e.get_entries(),
+            Some(ActiveSaveEditor::Tyrano(e)) => e
+                .get_editable_entries()
+                .into_iter()
+                .map(|(k, raw, editable)| (k, raw.clone(), raw, editable))
+                .filter(|(k, d, _, _)| {
+                    kv_q.is_empty()
+                        || k.to_lowercase().contains(&kv_q)
+                        || d.to_lowercase().contains(&kv_q)
+                })
+                .collect(),
             Some(ActiveSaveEditor::Es3(e)) => e
                 .get_entries()
                 .into_iter()
-                .map(|(k, t, v)| (k, format!("[{t}] {v}")))
+                .map(|(k, t, raw, editable)| (k, format!("[{t}] {raw}"), raw, editable))
+                .filter(|(k, d, _, _)| {
+                    kv_q.is_empty()
+                        || k.to_lowercase().contains(&kv_q)
+                        || d.to_lowercase().contains(&kv_q)
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -3473,12 +3955,19 @@ impl CheatGuiApp {
                     ui.label(RichText::new("操作").strong().color(STEAM_BLUE));
                     ui.end_row();
 
-                    for (k, v) in entries {
+                    for (k, display_v, raw_v, editable) in entries {
                         ui.label(&k);
-                        ui.label(truncate_chars(&v, 60));
-                        if ui.button("編輯").clicked() {
-                            self.edit_kv_key = Some(k);
-                            self.edit_kv_val = v;
+                        ui.label(truncate_chars(&display_v, 60));
+                        if editable {
+                            if ui.button("編輯").clicked() {
+                                self.edit_kv_key = Some(k);
+                                self.edit_kv_val = raw_v;
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Button::new("🔒 結構唯讀"))
+                                .on_disabled_hover_text(
+                                    "陣列或物件結構不支援純字串覆寫，以避免損毀存檔",
+                                );
                         }
                         ui.end_row();
                     }
@@ -3512,12 +4001,16 @@ impl CheatGuiApp {
                     }
                 });
 
-            if ui.button("🔄 重整進程").clicked() {
+            if ui
+                .add_enabled(!self.mem_scanning, egui::Button::new("🔄 重整進程"))
+                .clicked()
+            {
                 self.processes = list_running_processes(false);
                 self.selected_proc_idx = 0;
             }
             if ui
-                .add(
+                .add_enabled(
+                    !self.mem_scanning,
                     egui::Button::new(RichText::new("🔗 附加進程").color(Color32::WHITE))
                         .fill(ACCENT_BLUE),
                 )
@@ -3527,6 +4020,9 @@ impl CheatGuiApp {
                     self.mem_scanner = Some(MemoryScanner::new(p.pid, self.mem_val_type));
                     self.mem_status = format!("✅ 已附加至 {} (PID: {})", p.name, p.pid);
                 }
+            }
+            if self.mem_scanning {
+                ui.spinner();
             }
         });
 
@@ -3552,23 +4048,55 @@ impl CheatGuiApp {
             ui.label("搜尋數值：");
             ui.add(egui::TextEdit::singleline(&mut self.mem_scan_input).desired_width(110.0));
 
-            let attached = self.mem_scanner.is_some();
-            let has_cands = self
-                .mem_scanner
-                .as_ref()
-                .is_some_and(|s| !s.candidates.is_empty());
+            let attached = self.mem_scanner.is_some() && !self.mem_scanning;
+            let has_cands = !self.mem_scanning
+                && self
+                    .mem_scanner
+                    .as_ref()
+                    .is_some_and(|s| !s.candidates.is_empty());
 
             if ui
-                .add_enabled(attached, egui::Button::new("🔍 首次掃描"))
+                .add_enabled(
+                    attached,
+                    egui::Button::new(if self.mem_scanning {
+                        "⏳ 掃描中..."
+                    } else {
+                        "🔍 首次掃描"
+                    }),
+                )
                 .clicked()
             {
                 if let (Some(sc), Ok(val)) = (
-                    self.mem_scanner.as_mut(),
+                    self.mem_scanner.as_ref(),
                     self.mem_scan_input.trim().parse::<f64>(),
                 ) {
-                    match sc.first_scan(val, Some(self.mem_val_type), true, 50_000) {
-                        Ok(n) => self.mem_status = format!("首次掃描完成：找到 {n} 個位址"),
-                        Err(e) => self.mem_status = format!("❌ 掃描失敗: {e}"),
+                    if !val.is_finite() {
+                        self.mem_status = "⚠ 請輸入有限數字".to_string();
+                    } else {
+                        match sc.clone_handle() {
+                            Ok(hproc) => {
+                                let pid = sc.pid;
+                                let vtype = self.mem_val_type;
+                                let tx = self.bg_tx.clone();
+                                let repaint_ctx = ui.ctx().clone();
+                                self.mem_scanning = true;
+                                self.mem_status = "⏳ 背景掃描記憶體中...".to_string();
+                                thread::spawn(move || {
+                                    let found = MemoryScanner::run_first_scan_on_handle(
+                                        &hproc, val, vtype, true, 50_000,
+                                    );
+                                    let n = found.len();
+                                    let _ = tx.send(BgEvent::MemScanDone {
+                                        pid,
+                                        vtype,
+                                        candidates: found,
+                                        status: format!("首次掃描完成：找到 {n} 個位址"),
+                                    });
+                                    repaint_ctx.request_repaint();
+                                });
+                            }
+                            Err(e) => self.mem_status = format!("❌ 掃描失敗: {e}"),
+                        }
                     }
                 } else {
                     self.mem_status = "⚠ 請先附加進程並輸入有效數字".to_string();
@@ -3579,12 +4107,41 @@ impl CheatGuiApp {
                 .clicked()
             {
                 if let (Some(sc), Ok(val)) = (
-                    self.mem_scanner.as_mut(),
+                    self.mem_scanner.as_ref(),
                     self.mem_scan_input.trim().parse::<f64>(),
                 ) {
-                    match sc.next_scan(Some(val), ScanComparison::Exact) {
-                        Ok(n) => self.mem_status = format!("篩選完成：剩餘 {n} 個位址"),
-                        Err(e) => self.mem_status = format!("❌ 篩選失敗: {e}"),
+                    if !val.is_finite() {
+                        self.mem_status = "⚠ 請輸入有限數字".to_string();
+                    } else {
+                        match sc.clone_handle() {
+                            Ok(hproc) => {
+                                let pid = sc.pid;
+                                let vtype = sc.value_type;
+                                let prev = sc.candidates.clone();
+                                let tx = self.bg_tx.clone();
+                                let repaint_ctx = ui.ctx().clone();
+                                self.mem_scanning = true;
+                                self.mem_status = "⏳ 背景精確篩選中...".to_string();
+                                thread::spawn(move || {
+                                    let kept = MemoryScanner::run_next_scan_on_handle(
+                                        &hproc,
+                                        prev,
+                                        vtype,
+                                        Some(val),
+                                        ScanComparison::Exact,
+                                    );
+                                    let n = kept.len();
+                                    let _ = tx.send(BgEvent::MemScanDone {
+                                        pid,
+                                        vtype,
+                                        candidates: kept,
+                                        status: format!("篩選完成：剩餘 {n} 個位址"),
+                                    });
+                                    repaint_ctx.request_repaint();
+                                });
+                            }
+                            Err(e) => self.mem_status = format!("❌ 篩選失敗: {e}"),
+                        }
                     }
                 }
             }
@@ -3598,9 +4155,30 @@ impl CheatGuiApp {
                     .add_enabled(has_cands, egui::Button::new(label))
                     .clicked()
                 {
-                    if let Some(sc) = self.mem_scanner.as_mut() {
-                        match sc.next_scan(None, cmp) {
-                            Ok(n) => self.mem_status = format!("篩選完成：剩餘 {n} 個位址"),
+                    if let Some(sc) = self.mem_scanner.as_ref() {
+                        match sc.clone_handle() {
+                            Ok(hproc) => {
+                                let pid = sc.pid;
+                                let vtype = sc.value_type;
+                                let prev = sc.candidates.clone();
+                                let tx = self.bg_tx.clone();
+                                let repaint_ctx = ui.ctx().clone();
+                                self.mem_scanning = true;
+                                self.mem_status = "⏳ 背景條件篩選中...".to_string();
+                                thread::spawn(move || {
+                                    let kept = MemoryScanner::run_next_scan_on_handle(
+                                        &hproc, prev, vtype, None, cmp,
+                                    );
+                                    let n = kept.len();
+                                    let _ = tx.send(BgEvent::MemScanDone {
+                                        pid,
+                                        vtype,
+                                        candidates: kept,
+                                        status: format!("篩選完成：剩餘 {n} 個位址"),
+                                    });
+                                    repaint_ctx.request_repaint();
+                                });
+                            }
                             Err(e) => self.mem_status = format!("❌ 失敗: {e}"),
                         }
                     }
@@ -3609,21 +4187,33 @@ impl CheatGuiApp {
         });
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("寫入 / 鎖定數值：");
             ui.add(egui::TextEdit::singleline(&mut self.mem_write_input).desired_width(110.0));
             ui.label("備註：");
             ui.add(egui::TextEdit::singleline(&mut self.mem_freeze_label).desired_width(120.0));
-            ui.label(RichText::new(&self.mem_status).color(STEAM_BLUE));
         });
+        ui.label(
+            RichText::new(&self.mem_status)
+                .size(12.5)
+                .color(toast_color(&self.mem_status)),
+        );
         ui.separator();
 
         let mut write_addr: Option<usize> = None;
         let mut freeze_addr: Option<usize> = None;
         let mut unfreeze_addr: Option<usize> = None;
 
+        let total_cands = self
+            .mem_scanner
+            .as_ref()
+            .map(|s| s.candidates.len())
+            .unwrap_or(0);
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new("📋 掃描結果 (最多顯示前 200 筆)").strong());
+            cols[0].label(
+                RichText::new(format!("📋 掃描結果（共 {total_cands} 筆，顯示前 200 筆）"))
+                    .strong(),
+            );
             ScrollArea::vertical()
                 .id_salt("mem_res_scroll")
                 .show(&mut cols[0], |ui| {
@@ -3702,12 +4292,15 @@ impl CheatGuiApp {
     }
 
     fn render_cover_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut applied_cover: Option<(String, PathBuf)> = None;
-        let mut retired_preview: Option<TextureHandle> = None;
+        let bg_tx = self.bg_tx.clone();
 
         if let Some(modal) = self.cover_modal.as_mut() {
-            egui::Window::new(format!("🖼 更換封面 — {}", modal.game_name))
+            let short_name = truncate_chars(&modal.game_name, 26);
+            egui::Window::new(format!("🖼 更換封面 — {short_name}"))
+                .id(egui::Id::new("cover_modal_win"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3715,18 +4308,20 @@ impl CheatGuiApp {
                     ui.set_min_width(480.0);
                     ui.horizontal(|ui| {
                         if ui.button("📋 從剪貼簿讀取 (圖片或網址)").clicked() {
-                            match grab_image_from_clipboard() {
-                                Ok((img, desc)) => {
-                                    if let Some(old) = modal.preview_tex.take() {
-                                        retired_preview = Some(old);
-                                    }
-                                    modal.preview_tex =
-                                        Some(dynamic_image_to_texture(ctx, "cover_preview", &img));
-                                    modal.pending_img = Some(img);
-                                    modal.status_msg = format!("✅ 已讀取{desc}");
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            modal.status_msg = "⏳ 正在背景讀取剪貼簿...".to_string();
+                            let gname = modal.game_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            thread::spawn(move || {
+                                let result = grab_image_from_clipboard()
+                                    .map(|(img, desc)| (img, format!("✅ 已讀取{desc}")))
+                                    .map_err(|e| format!("⚠ {e}"));
+                                let _ = tx.send(BgEvent::CoverPreviewReady {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                         if ui.button("📂 選擇本機圖片...").clicked() {
                             if let Some(p) = rfd::FileDialog::new()
@@ -3763,21 +4358,26 @@ impl CheatGuiApp {
                             if !clean.is_empty() {
                                 modal.code_input = clean;
                             }
-                            match fetch_cover_image_by_code(&modal.code_input) {
-                                Ok(img) => {
-                                    if let Some(old) = modal.preview_tex.take() {
-                                        retired_preview = Some(old);
-                                    }
-                                    modal.preview_tex =
-                                        Some(dynamic_image_to_texture(ctx, "cover_preview", &img));
-                                    modal.pending_img = Some(img);
-                                    modal.status_msg = format!(
-                                        "✅ 已抓取 {} 第一個預覽圖，點擊下方套用",
-                                        modal.code_input.trim().to_ascii_uppercase()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let code = modal.code_input.trim().to_ascii_uppercase();
+                            modal.status_msg = format!("⏳ 正在背景抓取 {code} 預覽圖...");
+                            let gname = modal.game_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            thread::spawn(move || {
+                                let result = fetch_cover_image_by_code(&code)
+                                    .map(|img| {
+                                        (
+                                            img,
+                                            format!("✅ 已抓取 {code} 第一個預覽圖，點擊下方套用"),
+                                        )
+                                    })
+                                    .map_err(|e| format!("⚠ {e}"));
+                                let _ = tx.send(BgEvent::CoverPreviewReady {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
 
@@ -3790,18 +4390,21 @@ impl CheatGuiApp {
                                 .desired_width(320.0),
                         );
                         if ui.button("🌐 下載預覽").clicked() {
-                            match fetch_cover_image_from_url(&modal.url_input) {
-                                Ok(img) => {
-                                    if let Some(old) = modal.preview_tex.take() {
-                                        retired_preview = Some(old);
-                                    }
-                                    modal.preview_tex =
-                                        Some(dynamic_image_to_texture(ctx, "cover_preview", &img));
-                                    modal.pending_img = Some(img);
-                                    modal.status_msg = "✅ 下載成功，點擊下方套用".to_string();
-                                }
-                                Err(e) => modal.status_msg = format!("❌ {e}"),
-                            }
+                            let url = modal.url_input.clone();
+                            modal.status_msg = "⏳ 正在背景下載圖片預覽...".to_string();
+                            let gname = modal.game_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            thread::spawn(move || {
+                                let result = fetch_cover_image_from_url(&url)
+                                    .map(|img| (img, "✅ 下載成功，點擊下方套用".to_string()))
+                                    .map_err(|e| format!("❌ {e}"));
+                                let _ = tx.send(BgEvent::CoverPreviewReady {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
 
@@ -3809,12 +4412,18 @@ impl CheatGuiApp {
                     ui.label(
                         RichText::new(&modal.status_msg)
                             .size(12.0)
-                            .color(STEAM_BLUE),
+                            .color(toast_color(&modal.status_msg)),
                     );
 
                     if let Some(tex) = &modal.preview_tex {
                         ui.add_space(6.0);
-                        ui.image((tex.id(), Vec2::new(320.0, 200.0)));
+                        let sz = Vec2::new(320.0, 200.0);
+                        let uv = aspect_cover_uv(tex.size_vec2(), sz);
+                        ui.add(
+                            egui::Image::new((tex.id(), sz))
+                                .uv(uv)
+                                .rounding(Rounding::same(6.0)),
+                        );
                     }
 
                     ui.add_space(10.0);
@@ -3845,9 +4454,6 @@ impl CheatGuiApp {
                 });
         }
 
-        if let Some(old) = retired_preview {
-            self.retired_textures.push((3, old));
-        }
         if let Some((gname, dst)) = applied_cover {
             self.invalidate_cover(&gname, dst);
             self.status_toast = format!("✅ 已更新「{gname}」封面");
@@ -3862,97 +4468,207 @@ impl CheatGuiApp {
     }
 
     fn render_meta_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut save_req: Option<(String, String, String, String, String, String, String)> = None;
         let mut full_fetch_req: Option<(String, String, String, String)> = None;
         let is_fetching = self.is_full_fetching;
+        let bg_tx = self.bg_tx.clone();
 
         if let Some(modal) = self.meta_modal.as_mut() {
             egui::Window::new("✏ 編輯遊戲資訊與來源")
+                .id(egui::Id::new("meta_modal_win"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(460.0);
-                    ui.label(
-                        RichText::new(format!("資料夾名稱：{}", modal.folder_name))
-                            .color(TEXT_MUTED),
+                    ui.set_min_width(510.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("資料夾：{}", modal.folder_name))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("顯示名稱：");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut modal.display_name)
-                                .desired_width(320.0),
-                        );
-                    });
+                    ui.add_space(8.0);
                     let mut rj_changed = false;
                     let mut ra_changed = false;
                     let mut steam_changed = false;
+                    let lbl_w = 96.0;
+                    let field_w = 240.0;
+                    let full_field_w = 374.0;
+                    let btn_w = 126.0;
+                    let row_h = 26.0;
+
                     ui.horizontal(|ui| {
-                        ui.label("RJ / VJ 編號：");
-                        let rj_resp = ui.add(
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("顯示名稱："));
+                        ui.add_sized(
+                            [full_field_w, row_h],
+                            egui::TextEdit::singleline(&mut modal.display_name)
+                                .vertical_align(Align::Center),
+                        );
+                    });
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("RJ / VJ 編號："));
+                        let rj_resp = ui.add_sized(
+                            [field_w, row_h],
                             egui::TextEdit::singleline(&mut modal.rj_code)
-                                .hint_text("RJ123456 或直接貼上 DLsite 網址")
-                                .desired_width(180.0),
+                                .hint_text("RJ399541 或貼上 DLsite 網址")
+                                .vertical_align(Align::Center),
                         );
                         rj_changed = rj_resp.changed();
-                        if ui.button("🔍 從 DLsite 抓取標題").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new("🔍 DLsite 抓標題")
+                                    .min_size(Vec2::new(btn_w, row_h)),
+                            )
+                            .clicked()
+                        {
                             let clean = normalize_rj_code(&modal.rj_code);
                             if !clean.is_empty() {
                                 modal.rj_code = clean;
                             }
-                            if let Some(t) = fetch_dlsite_title_by_rj(&modal.rj_code) {
-                                modal.display_name = t;
-                                // DLsite release date always takes priority across platforms
-                                if let Some(d) = fetch_release_date_by_code(&modal.rj_code) {
-                                    modal.release_date = d;
-                                }
-                                modal.status_msg = "✅ 已從 DLsite 抓回繁中/日文標題".to_string();
-                            } else {
-                                modal.status_msg =
-                                    "⚠ 無法從 DLsite 抓取標題，請檢查 RJ 編號".to_string();
-                            }
+                            let rj = modal.rj_code.clone();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = "⏳ 正在背景從 DLsite 抓取標題...".to_string();
+                            thread::spawn(move || {
+                                let title = fetch_dlsite_title_by_rj(&rj);
+                                let release_date = if title.is_some() {
+                                    fetch_release_date_by_code(&rj)
+                                } else {
+                                    None
+                                };
+                                let status = if title.is_some() {
+                                    "✅ 已從 DLsite 抓回繁中/日文標題".to_string()
+                                } else {
+                                    "⚠ 無法從 DLsite 抓取標題，請檢查 RJ 編號".to_string()
+                                };
+                                let _ = tx.send(BgEvent::MetaFieldFetched {
+                                    folder,
+                                    title,
+                                    release_date,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
+                    ui.add_space(4.0);
+
                     ui.horizontal(|ui| {
-                        ui.label("RA 編號： ");
-                        let ra_resp = ui.add(
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("RA 編號："));
+                        let ra_resp = ui.add_sized(
+                            [field_w, row_h],
                             egui::TextEdit::singleline(&mut modal.ra_code)
-                                .hint_text("RA12345678 或直接貼上 072 網址")
-                                .desired_width(180.0),
+                                .hint_text("RA25069898 或貼上 072 網址")
+                                .vertical_align(Align::Center),
                         );
                         ra_changed = ra_resp.changed();
                     });
+                    ui.add_space(4.0);
+
                     ui.horizontal(|ui| {
-                        ui.label("Steam ID：");
-                        let steam_resp = ui.add(
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("Steam ID："));
+                        let steam_resp = ui.add_sized(
+                            [field_w, row_h],
                             egui::TextEdit::singleline(&mut modal.steam_id)
-                                .hint_text("AppID 或直接貼上 Steam 網址")
-                                .desired_width(180.0),
+                                .hint_text("AppID 或貼上 Steam 網址")
+                                .vertical_align(Align::Center),
                         );
                         steam_changed = steam_resp.changed();
-                        if ui.button("🔍 從 Steam 抓取標題").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new("🔍 Steam 抓標題")
+                                    .min_size(Vec2::new(btn_w, row_h)),
+                            )
+                            .clicked()
+                        {
                             let clean = normalize_steam_id(&modal.steam_id);
                             if !clean.is_empty() {
                                 modal.steam_id = clean;
                             }
-                            if let Some(t) = fetch_steam_title_by_id(&modal.steam_id) {
-                                modal.display_name = t;
-                                if modal.release_date.trim().is_empty() {
-                                    if let Some(d) = fetch_release_date_for_game(
-                                        &modal.rj_code,
-                                        &modal.ra_code,
-                                        &modal.steam_id,
-                                    ) {
-                                        modal.release_date = d;
-                                    }
-                                }
-                                modal.status_msg = "✅ 已從 Steam 抓回繁中/官方標題".to_string();
-                            } else {
-                                modal.status_msg =
-                                    "⚠ 無法從 Steam 抓取標題，請檢查 AppID".to_string();
-                            }
+                            let sid = modal.steam_id.clone();
+                            let rj = modal.rj_code.clone();
+                            let ra = modal.ra_code.clone();
+                            let need_rd = modal.release_date.trim().is_empty();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = "⏳ 正在背景從 Steam 抓取標題...".to_string();
+                            thread::spawn(move || {
+                                let title = fetch_steam_title_by_id(&sid);
+                                let release_date = if title.is_some() && need_rd {
+                                    fetch_release_date_for_game(&rj, &ra, &sid)
+                                } else {
+                                    None
+                                };
+                                let status = if title.is_some() {
+                                    "✅ 已從 Steam 抓回繁中/官方標題".to_string()
+                                } else {
+                                    "⚠ 無法從 Steam 抓取標題，請檢查 AppID".to_string()
+                                };
+                                let _ = tx.send(BgEvent::MetaFieldFetched {
+                                    folder,
+                                    title,
+                                    release_date,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("上市日期："));
+                        ui.add_sized(
+                            [field_w, row_h],
+                            egui::TextEdit::singleline(&mut modal.release_date)
+                                .hint_text("YYYY-MM-DD，例如 2024-05-18")
+                                .vertical_align(Align::Center),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new("📅 商店抓上市日")
+                                    .min_size(Vec2::new(btn_w, row_h)),
+                            )
+                            .on_hover_text("多平台優先順序：DLsite > 072Project > Steam")
+                            .clicked()
+                        {
+                            let rj = modal.rj_code.clone();
+                            let ra = modal.ra_code.clone();
+                            let sid = modal.steam_id.clone();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = "⏳ 正在背景查詢商店上市日期...".to_string();
+                            thread::spawn(move || {
+                                let (release_date, status) = match fetch_release_date_with_source(
+                                    &rj, &ra, &sid,
+                                ) {
+                                    Some((d, src)) => (
+                                        Some(d.clone()),
+                                        format!("✅ 已從 {src} 抓回上市日期：{d}"),
+                                    ),
+                                    None => (
+                                        None,
+                                        "⚠ 無法從商店取得上市日期（請確認 RJ / RA / Steam 編號）"
+                                            .to_string(),
+                                    ),
+                                };
+                                let _ = tx.send(BgEvent::MetaFieldFetched {
+                                    folder,
+                                    title: None,
+                                    release_date,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
                     auto_extract_store_inputs(
@@ -3964,34 +4680,9 @@ impl CheatGuiApp {
                         ra_changed,
                         steam_changed,
                     );
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("上市日期：");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut modal.release_date)
-                                .hint_text("YYYY-MM-DD，例如 2024-05-18")
-                                .desired_width(180.0),
-                        );
-                        if ui
-                            .button("📅 從商店抓上市日")
-                            .on_hover_text("多平台優先順序：DLsite > 072Project > Steam")
-                            .clicked()
-                        {
-                            if let Some((d, src)) = fetch_release_date_with_source(
-                                &modal.rj_code,
-                                &modal.ra_code,
-                                &modal.steam_id,
-                            ) {
-                                modal.release_date = d.clone();
-                                modal.status_msg = format!("✅ 已從 {src} 抓回上市日期：{d}");
-                            } else {
-                                modal.status_msg =
-                                    "⚠ 無法從商店取得上市日期（請確認 RJ / RA / Steam 編號）"
-                                        .to_string();
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("遊戲來源：");
+                        ui.add_sized([lbl_w, row_h], egui::Label::new("遊戲來源："));
                         for opt in ["自動", "DLsite", "Steam", "072", "其他"] {
                             let active = modal.source == opt;
                             if ui
@@ -4018,7 +4709,11 @@ impl CheatGuiApp {
 
                     if !modal.status_msg.is_empty() {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(&modal.status_msg).color(STEAM_BLUE));
+                        ui.label(
+                            RichText::new(&modal.status_msg)
+                                .size(12.0)
+                                .color(toast_color(&modal.status_msg)),
+                        );
                     }
 
                     ui.add_space(10.0);
@@ -4074,10 +4769,33 @@ impl CheatGuiApp {
         }
 
         if let Some((folder, dn, rj, ra, sid, rdate, src)) = save_req {
-            let _ = set_game_source(&mut self.metadata, &folder, &src);
-            let _ = set_game_steam_id(&mut self.metadata, &folder, &sid);
-            let _ = set_game_release_date(&mut self.metadata, &folder, &rdate);
-            match set_game_metadata(&mut self.metadata, &folder, &dn, &rj, &ra) {
+            let entry = self.metadata.entry(folder).or_default();
+            entry.display_name = dn.trim().to_string();
+            let clean_rj = normalize_rj_code(&rj);
+            entry.rj = if !clean_rj.is_empty() {
+                clean_rj
+            } else if rj.contains("://") {
+                String::new()
+            } else {
+                rj.trim().to_ascii_uppercase()
+            };
+            let clean_ra = normalize_ra_code(&ra);
+            entry.ra = if !clean_ra.is_empty() {
+                clean_ra
+            } else if ra.contains("://") {
+                String::new()
+            } else {
+                ra.trim().to_ascii_uppercase()
+            };
+            entry.steam_id = normalize_steam_id(&sid);
+            entry.release_date = normalize_release_date(&rdate);
+            let trimmed_src = src.trim();
+            entry.source = if trimmed_src == "自動" {
+                String::new()
+            } else {
+                trimmed_src.to_string()
+            };
+            match save_metadata(&self.metadata) {
                 Ok(()) => {
                     self.bump_data_version();
                     self.status_toast = format!("✅ 已儲存資訊與來源: {dn}");
@@ -4091,11 +4809,11 @@ impl CheatGuiApp {
     }
 
     fn render_tag_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut save_req: Option<(String, String, String, String, Vec<String>)> = None;
-        let mut applied_cover: Option<(String, PathBuf)> = None;
         let mut full_fetch_req: Option<(String, String, String, String)> = None;
         let is_fetching = self.is_full_fetching;
+        let bg_tx = self.bg_tx.clone();
 
         if let Some(modal) = self.tag_modal.as_mut() {
             let existing_all: Vec<(String, usize)> =
@@ -4118,7 +4836,10 @@ impl CheatGuiApp {
                 "觸手",
             ];
 
-            egui::Window::new(format!("🏷 編輯標籤 — {}", modal.display_name))
+            let short_title = truncate_chars(&modal.display_name, 26);
+            egui::Window::new(format!("🏷 編輯標籤 — {short_title}"))
+                .id(egui::Id::new("tag_modal_win"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4133,7 +4854,7 @@ impl CheatGuiApp {
                         ui.label("RJ / VJ 編號：");
                         let rj_resp = ui.add(
                             egui::TextEdit::singleline(&mut modal.rj_code)
-                                .hint_text("RJ123456 或直接貼上網址")
+                                .hint_text("RJ399541 或直接貼上網址")
                                 .desired_width(170.0),
                         );
                         rj_changed = rj_resp.changed();
@@ -4150,43 +4871,60 @@ impl CheatGuiApp {
                             if !clean.is_empty() {
                                 modal.rj_code = clean;
                             }
-                            match fetch_tags_by_code(&modal.rj_code) {
-                                Ok(fetched) => {
-                                    let cnt = fetched.len();
-                                    modal.tags.extend(fetched);
-                                    modal.tags = normalize_tags(std::mem::take(&mut modal.tags));
-                                    modal.status_msg = format!(
-                                        "✅ 已從 DLsite ({}) 捕捉 {cnt} 個標籤",
-                                        modal.rj_code.trim().to_ascii_uppercase()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let code = modal.rj_code.trim().to_ascii_uppercase();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = format!("⏳ 正在背景從 DLsite ({code}) 抓標籤...");
+                            thread::spawn(move || {
+                                let (tags, status) = match fetch_tags_by_code(&code) {
+                                    Ok(fetched) => {
+                                        let cnt = fetched.len();
+                                        (
+                                            fetched,
+                                            format!("✅ 已從 DLsite ({code}) 捕捉 {cnt} 個標籤"),
+                                        )
+                                    }
+                                    Err(e) => (Vec::new(), format!("⚠ {e}")),
+                                };
+                                let _ = tx.send(BgEvent::TagsFetched {
+                                    folder,
+                                    tags,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                         if ui.button("🖼 抓預覽圖設封面").clicked() {
                             let clean = normalize_rj_code(&modal.rj_code);
                             if !clean.is_empty() {
                                 modal.rj_code = clean;
                             }
-                            match fetch_cover_image_by_code(&modal.rj_code).and_then(|img| {
-                                set_custom_cover_from_image(&modal.folder_name, &img)
-                            }) {
-                                Ok(dst) => {
-                                    applied_cover = Some((modal.folder_name.clone(), dst));
-                                    modal.status_msg = format!(
-                                        "✅ 已將 {} 第一個預覽圖設為封面！",
-                                        modal.rj_code.trim().to_ascii_uppercase()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let code = modal.rj_code.trim().to_ascii_uppercase();
+                            let gname = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = format!("⏳ 正在背景抓取 {code} 預覽圖...");
+                            thread::spawn(move || {
+                                let result = fetch_cover_image_by_code(&code)
+                                    .and_then(|img| set_custom_cover_from_image(&gname, &img))
+                                    .map(|dst| {
+                                        (dst, format!("✅ 已將 {code} 第一個預覽圖設為封面！"))
+                                    })
+                                    .map_err(|e| format!("⚠ {e}"));
+                                let _ = tx.send(BgEvent::QuickCoverApplied {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("RA 編號：");
                         let ra_resp = ui.add(
                             egui::TextEdit::singleline(&mut modal.ra_code)
-                                .hint_text("RA12345678 或直接貼上網址")
+                                .hint_text("RA25069898 或直接貼上網址")
                                 .desired_width(160.0),
                         );
                         ra_changed = ra_resp.changed();
@@ -4203,36 +4941,56 @@ impl CheatGuiApp {
                             if !clean.is_empty() {
                                 modal.ra_code = clean;
                             }
-                            match fetch_tags_by_code(&modal.ra_code) {
-                                Ok(fetched) => {
-                                    let cnt = fetched.len();
-                                    modal.tags.extend(fetched);
-                                    modal.tags = normalize_tags(std::mem::take(&mut modal.tags));
-                                    modal.status_msg = format!(
-                                        "✅ 已從 072Project ({}) 捕捉 {cnt} 個標籤",
-                                        modal.ra_code.trim().to_ascii_uppercase()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let code = modal.ra_code.trim().to_ascii_uppercase();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg =
+                                format!("⏳ 正在背景從 072Project ({code}) 抓標籤...");
+                            thread::spawn(move || {
+                                let (tags, status) = match fetch_tags_by_code(&code) {
+                                    Ok(fetched) => {
+                                        let cnt = fetched.len();
+                                        (
+                                            fetched,
+                                            format!(
+                                                "✅ 已從 072Project ({code}) 捕捉 {cnt} 個標籤"
+                                            ),
+                                        )
+                                    }
+                                    Err(e) => (Vec::new(), format!("⚠ {e}")),
+                                };
+                                let _ = tx.send(BgEvent::TagsFetched {
+                                    folder,
+                                    tags,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                         if ui.button("🖼 抓預覽圖設封面").clicked() {
                             let clean = normalize_ra_code(&modal.ra_code);
                             if !clean.is_empty() {
                                 modal.ra_code = clean;
                             }
-                            match fetch_cover_image_by_code(&modal.ra_code).and_then(|img| {
-                                set_custom_cover_from_image(&modal.folder_name, &img)
-                            }) {
-                                Ok(dst) => {
-                                    applied_cover = Some((modal.folder_name.clone(), dst));
-                                    modal.status_msg = format!(
-                                        "✅ 已將 {} 第一個預覽圖設為封面！",
-                                        modal.ra_code.trim().to_ascii_uppercase()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let code = modal.ra_code.trim().to_ascii_uppercase();
+                            let gname = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = format!("⏳ 正在背景抓取 {code} 預覽圖...");
+                            thread::spawn(move || {
+                                let result = fetch_cover_image_by_code(&code)
+                                    .and_then(|img| set_custom_cover_from_image(&gname, &img))
+                                    .map(|dst| {
+                                        (dst, format!("✅ 已將 {code} 第一個預覽圖設為封面！"))
+                                    })
+                                    .map_err(|e| format!("⚠ {e}"));
+                                let _ = tx.send(BgEvent::QuickCoverApplied {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                         if !modal.rj_code.trim().is_empty()
                             && !modal.ra_code.trim().is_empty()
@@ -4246,32 +5004,41 @@ impl CheatGuiApp {
                             if !clean_ra.is_empty() {
                                 modal.ra_code = clean_ra;
                             }
-                            let mut total = 0usize;
-                            let mut errs = Vec::new();
-                            for code in [modal.rj_code.clone(), modal.ra_code.clone()] {
-                                match fetch_tags_by_code(&code) {
-                                    Ok(f) => {
-                                        total += f.len();
-                                        modal.tags.extend(f);
+                            let rj_c = modal.rj_code.clone();
+                            let ra_c = modal.ra_code.clone();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = "⏳ 正在背景同時抓取 RJ 與 RA 標籤...".to_string();
+                            thread::spawn(move || {
+                                let mut combined = Vec::new();
+                                let mut errs = Vec::new();
+                                for code in [rj_c, ra_c] {
+                                    match fetch_tags_by_code(&code) {
+                                        Ok(f) => combined.extend(f),
+                                        Err(e) => errs.push(e.to_string()),
                                     }
-                                    Err(e) => errs.push(e.to_string()),
                                 }
-                            }
-                            modal.tags = normalize_tags(std::mem::take(&mut modal.tags));
-                            if errs.is_empty() {
-                                modal.status_msg =
-                                    format!("✅ 已從 RJ 與 RA 共捕捉 {total} 個標籤（已去重合併）");
-                            } else {
-                                modal.status_msg =
-                                    format!("⚠ 已捕捉 {total} 個，部分失敗：{}", errs.join("；"));
-                            }
+                                let total = combined.len();
+                                let status = if errs.is_empty() {
+                                    format!("✅ 已從 RJ 與 RA 共捕捉 {total} 個標籤（已去重合併）")
+                                } else {
+                                    format!("⚠ 已捕捉 {total} 個，部分失敗：{}", errs.join("；"))
+                                };
+                                let _ = tx.send(BgEvent::TagsFetched {
+                                    folder,
+                                    tags: combined,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Steam ID：");
                         let steam_resp = ui.add(
                             egui::TextEdit::singleline(&mut modal.steam_id)
-                                .hint_text("123456 或直接貼上網址")
+                                .hint_text("4150720 或直接貼上網址")
                                 .desired_width(160.0),
                         );
                         steam_changed = steam_resp.changed();
@@ -4288,36 +5055,53 @@ impl CheatGuiApp {
                             if !clean.is_empty() {
                                 modal.steam_id = clean;
                             }
-                            match fetch_tags_by_code(&modal.steam_id) {
-                                Ok(fetched) => {
-                                    let cnt = fetched.len();
-                                    modal.tags.extend(fetched);
-                                    modal.tags = normalize_tags(std::mem::take(&mut modal.tags));
-                                    modal.status_msg = format!(
-                                        "✅ 已從 Steam ({}) 捕捉 {cnt} 個標籤",
-                                        modal.steam_id.trim()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let sid = modal.steam_id.trim().to_string();
+                            let folder = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = format!("⏳ 正在背景從 Steam ({sid}) 抓標籤...");
+                            thread::spawn(move || {
+                                let (tags, status) = match fetch_tags_by_code(&sid) {
+                                    Ok(fetched) => {
+                                        let cnt = fetched.len();
+                                        (
+                                            fetched,
+                                            format!("✅ 已從 Steam ({sid}) 捕捉 {cnt} 個標籤"),
+                                        )
+                                    }
+                                    Err(e) => (Vec::new(), format!("⚠ {e}")),
+                                };
+                                let _ = tx.send(BgEvent::TagsFetched {
+                                    folder,
+                                    tags,
+                                    status,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                         if ui.button("🖼 抓預覽圖設封面").clicked() {
                             let clean = normalize_steam_id(&modal.steam_id);
                             if !clean.is_empty() {
                                 modal.steam_id = clean;
                             }
-                            match fetch_cover_image_by_code(&modal.steam_id).and_then(|img| {
-                                set_custom_cover_from_image(&modal.folder_name, &img)
-                            }) {
-                                Ok(dst) => {
-                                    applied_cover = Some((modal.folder_name.clone(), dst));
-                                    modal.status_msg = format!(
-                                        "✅ 已將 Steam ({}) 預覽圖設為封面！",
-                                        modal.steam_id.trim()
-                                    );
-                                }
-                                Err(e) => modal.status_msg = format!("⚠ {e}"),
-                            }
+                            let sid = modal.steam_id.trim().to_string();
+                            let gname = modal.folder_name.clone();
+                            let tx = bg_tx.clone();
+                            let rctx = ctx.clone();
+                            modal.status_msg = format!("⏳ 正在背景抓取 Steam ({sid}) 預覽圖...");
+                            thread::spawn(move || {
+                                let result = fetch_cover_image_by_code(&sid)
+                                    .and_then(|img| set_custom_cover_from_image(&gname, &img))
+                                    .map(|dst| {
+                                        (dst, format!("✅ 已將 Steam ({sid}) 預覽圖設為封面！"))
+                                    })
+                                    .map_err(|e| format!("⚠ {e}"));
+                                let _ = tx.send(BgEvent::QuickCoverApplied {
+                                    game_name: gname,
+                                    result,
+                                });
+                                rctx.request_repaint();
+                            });
                         }
                     });
                     auto_extract_store_inputs(
@@ -4358,39 +5142,47 @@ impl CheatGuiApp {
                         ui.label(
                             RichText::new(&modal.status_msg)
                                 .size(12.0)
-                                .color(STEAM_BLUE),
+                                .color(toast_color(&modal.status_msg)),
                         );
                     }
                     ui.separator();
 
                     ui.label(
-                        RichText::new("目前標籤（點擊可移除）：")
-                            .size(12.5)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "目前標籤（共 {} 個，點擊可移除）：",
+                            modal.tags.len()
+                        ))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
                     );
                     ui.add_space(4.0);
                     if modal.tags.is_empty() {
                         ui.label(RichText::new("（尚無標籤）").size(12.0).color(TEXT_MUTED));
                     } else {
                         let mut to_remove: Option<usize> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, t) in modal.tags.iter().enumerate() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!("#{t} ×"))
-                                                .size(12.5)
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(Color32::from_rgb(13, 148, 136))
-                                        .rounding(Rounding::same(12.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    to_remove = Some(i);
-                                }
-                            }
-                        });
+                        ScrollArea::vertical()
+                            .id_salt("tag_modal_cur_scroll")
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, t) in modal.tags.iter().enumerate() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(format!("#{t} ×"))
+                                                        .size(12.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(13, 148, 136))
+                                                .rounding(Rounding::same(12.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            to_remove = Some(i);
+                                        }
+                                    }
+                                });
+                            });
                         if let Some(idx) = to_remove {
                             modal.tags.remove(idx);
                         }
@@ -4558,15 +5350,27 @@ impl CheatGuiApp {
         if let Some((folder, rj, ra, sid)) = full_fetch_req {
             self.start_full_store_fetch(ctx, folder, rj, ra, sid);
         }
-        if let Some((gname, dst)) = applied_cover {
-            self.invalidate_cover(&gname, dst);
-            self.status_toast = format!("✅ 已更新「{gname}」封面");
-        }
         if let Some((folder, rj, ra, sid, tags)) = save_req {
-            let (dn, _, _) = get_game_full_info(&folder, &self.metadata);
-            let _ = set_game_steam_id(&mut self.metadata, &folder, &sid);
-            let _ = set_game_metadata(&mut self.metadata, &folder, &dn, &rj, &ra);
-            match set_game_tags(&mut self.metadata, &folder, tags) {
+            let entry = self.metadata.entry(folder).or_default();
+            let clean_rj = normalize_rj_code(&rj);
+            entry.rj = if !clean_rj.is_empty() {
+                clean_rj
+            } else if rj.contains("://") {
+                String::new()
+            } else {
+                rj.trim().to_ascii_uppercase()
+            };
+            let clean_ra = normalize_ra_code(&ra);
+            entry.ra = if !clean_ra.is_empty() {
+                clean_ra
+            } else if ra.contains("://") {
+                String::new()
+            } else {
+                ra.trim().to_ascii_uppercase()
+            };
+            entry.steam_id = normalize_steam_id(&sid);
+            entry.tags = normalize_tags(tags);
+            match save_metadata(&self.metadata) {
                 Ok(()) => {
                     self.bump_data_version();
                     self.status_toast = "✅ 已儲存遊戲標籤".to_string();
@@ -4580,14 +5384,17 @@ impl CheatGuiApp {
     }
 
     fn render_actor_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut apply_actor = false;
 
         if let Some(modal) = self.actor_modal.as_mut() {
             egui::Window::new(format!(
                 "👤 編輯角色 #{} — {}",
-                modal.actor_id, modal.actor_name
+                modal.actor_id,
+                truncate_chars(&modal.actor_name, 20)
             ))
+            .id(egui::Id::new("actor_modal_win"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4682,6 +5489,7 @@ impl CheatGuiApp {
                     }
                     _ => {}
                 }
+                self.save_dirty = true;
                 self.status_toast = format!(
                     "✅ 已更新角色「{}」(含 HP/MP 最大值同步)，記得點擊「寫入存檔」",
                     m.actor_name
@@ -4712,7 +5520,7 @@ impl CheatGuiApp {
             .count();
         let tex = self.get_or_load_cover(ctx, &game.name, game.cover_path.as_deref());
 
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut do_reroll = false;
         let mut do_launch = false;
         let mut do_detail = false;
@@ -4720,16 +5528,40 @@ impl CheatGuiApp {
         let mut do_mark_played = false;
 
         egui::Window::new("🎲 好手氣抽選結果（未標記「已遊玩」）")
+            .id(egui::Id::new("lucky_modal_win"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_min_width(460.0);
                 ui.vertical_centered(|ui| {
+                    let cover_sz = Vec2::new(352.0, 220.0);
                     if let Some(t) = &tex {
-                        ui.image((t.id(), Vec2::new(352.0, 220.0)));
+                        let uv = aspect_cover_uv(t.size_vec2(), cover_sz);
+                        ui.add(
+                            egui::Image::new((t.id(), cover_sz))
+                                .uv(uv)
+                                .rounding(Rounding::same(8.0)),
+                        );
                     } else {
-                        ui.label(RichText::new("（無封面預覽）").color(TEXT_MUTED));
+                        let (rect, _) = ui.allocate_exact_size(cover_sz, Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            Rounding::same(8.0),
+                            Color32::from_rgb(20, 27, 36),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if game.cover_path.is_some() {
+                                "⏳ 載入封面中..."
+                            } else {
+                                "尚無封面圖片"
+                            },
+                            egui::FontId::proportional(13.0),
+                            TEXT_MUTED,
+                        );
                     }
                     ui.add_space(8.0);
                     ui.add(
@@ -4852,7 +5684,7 @@ impl CheatGuiApp {
         if !self.library_modal_open {
             return;
         }
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut scan_single_req: Option<PathBuf> = None;
         let mut scan_all_req = false;
         let mut remove_req: Option<PathBuf> = None;
@@ -4860,7 +5692,9 @@ impl CheatGuiApp {
         let mut add_new_root: Option<PathBuf> = None;
 
         let roots_snapshot = self.library_roots.clone();
-        egui::Window::new("📚 遊戲資料庫管理（可加入多個資料夾並分別掃描）")
+        egui::Window::new("📚 遊戲資料庫管理")
+            .id(egui::Id::new("library_modal_win"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4898,6 +5732,7 @@ impl CheatGuiApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
+                                            ui.set_max_width(300.0);
                                             ui.label(
                                                 RichText::new(format!(
                                                     "📁 {lib_name}  ({count} 款遊戲)"
@@ -4906,11 +5741,16 @@ impl CheatGuiApp {
                                                 .strong()
                                                 .color(TEXT_MAIN),
                                             );
-                                            ui.label(
-                                                RichText::new(root.display().to_string())
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
-                                            );
+                                            let path_str = root.display().to_string();
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&path_str)
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(path_str);
                                         });
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -5012,11 +5852,14 @@ impl CheatGuiApp {
     }
 
     fn render_store_picker_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut open_urls: Vec<String> = Vec::new();
 
         if let Some(modal) = self.store_picker_modal.as_ref() {
-            egui::Window::new(format!("🌐 選擇要開啟的商店頁面 — {}", modal.game_title))
+            let short_title = truncate_chars(&modal.game_title, 26);
+            egui::Window::new(format!("🌐 開啟商店頁面 — {short_title}"))
+                .id(egui::Id::new("store_picker_modal_win"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -5119,12 +5962,72 @@ fn setup_steam_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_DARK;
     visuals.window_fill = BG_PANEL;
+    visuals.extreme_bg_color = Color32::from_rgb(15, 20, 27);
+    visuals.window_rounding = Rounding::same(8.0);
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(56, 72, 92));
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
     visuals.widgets.inactive.bg_fill = BG_CARD;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(47, 61, 80);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
     visuals.widgets.active.bg_fill = ACCENT_BLUE;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
     visuals.selection.bg_fill = ACCENT_BLUE;
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = Vec2::new(9.0, 4.5);
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    ctx.set_style(style);
+}
+
+fn toast_color(msg: &str) -> Color32 {
+    if msg.starts_with('❌') {
+        Color32::from_rgb(248, 113, 113)
+    } else if msg.starts_with('⚠') {
+        Color32::from_rgb(251, 191, 36)
+    } else if msg.starts_with('✅') || msg.starts_with('🚀') {
+        Color32::from_rgb(74, 222, 128)
+    } else {
+        STEAM_BLUE
+    }
+}
+
+/// Compute `object-fit: cover` UV rect so non-16:10 covers never stretch or distort.
+fn aspect_cover_uv(tex_size: Vec2, rect_size: Vec2) -> egui::Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect_size.x <= 0.0 || rect_size.y <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let dst_aspect = rect_size.x / rect_size.y;
+    if (tex_aspect - dst_aspect).abs() < 0.01 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    if tex_aspect > dst_aspect {
+        let keep = dst_aspect / tex_aspect;
+        let pad = (1.0 - keep) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else {
+        let keep = tex_aspect / dst_aspect;
+        let pad = (1.0 - keep) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    }
+}
+
+fn render_modal_backdrop(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("modal_backdrop_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(150));
+        });
 }
 
 fn decode_color_image_from_path(path: &Path) -> Option<ColorImage> {

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::backup::app_root;
+use crate::backup::{app_root, atomic_write, backup_corrupt_file};
 use crate::cover_manager::find_existing_cover_path;
 use crate::live_hook::is_live_hook_installed;
 use crate::save_sol::find_lostlife_sol_files;
@@ -43,17 +43,26 @@ fn config_file() -> PathBuf {
 }
 
 fn load_config() -> CheatConfig {
-    if let Ok(txt) = fs::read_to_string(config_file()) {
-        if let Ok(cfg) = serde_json::from_str::<CheatConfig>(&txt) {
-            return cfg;
+    let p = config_file();
+    match fs::read_to_string(&p) {
+        Ok(txt) => match serde_json::from_str::<CheatConfig>(&txt) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                backup_corrupt_file(&p);
+                CheatConfig::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheatConfig::default(),
+        Err(_) => {
+            backup_corrupt_file(&p);
+            CheatConfig::default()
         }
     }
-    CheatConfig::default()
 }
 
 fn write_config(cfg: &CheatConfig) {
     if let Ok(txt) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(config_file(), txt.as_bytes());
+        let _ = atomic_write(&config_file(), txt.as_bytes());
     }
 }
 

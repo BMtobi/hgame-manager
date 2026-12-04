@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::backup::create_save_backup;
+use crate::backup::{atomic_write, create_save_backup};
 use crate::error::{CheatError, CheatResult};
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,17 @@ pub enum Amf3Val {
 }
 
 impl Amf3Val {
+    pub fn is_scalar(&self) -> bool {
+        matches!(
+            self,
+            Amf3Val::Null
+                | Amf3Val::Bool(_)
+                | Amf3Val::Int(_)
+                | Amf3Val::Double(_)
+                | Amf3Val::String(_)
+        )
+    }
+
     pub fn display_compact(&self) -> String {
         match self {
             Amf3Val::Null => "null".into(),
@@ -387,9 +398,25 @@ impl SolSaveEditor {
             )));
         }
         let name_len = u16::from_be_bytes([raw[16], raw[17]]) as usize;
-        let sol_name = String::from_utf8_lossy(&raw[18..18 + name_len]).into_owned();
-        let pos = 18 + name_len;
+        let pos = 18usize
+            .checked_add(name_len)
+            .ok_or_else(|| CheatError::Amf3("Corrupt .sol name length".into()))?;
+        let data_start = pos
+            .checked_add(4)
+            .ok_or_else(|| CheatError::Amf3("Corrupt .sol header offset".into()))?;
+        if data_start > raw.len() {
+            return Err(CheatError::Amf3(format!(
+                "Truncated Flash .sol header (need {data_start} bytes, got {})",
+                raw.len()
+            )));
+        }
+        let sol_name = String::from_utf8_lossy(&raw[18..pos]).into_owned();
         let amf_version = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        if amf_version != 3 {
+            return Err(CheatError::Amf3(format!(
+                "Unsupported Flash .sol AMF version {amf_version} (only AMF3 is supported)"
+            )));
+        }
 
         let mut reader = Amf3Reader {
             data: &raw,
@@ -418,14 +445,19 @@ impl SolSaveEditor {
     }
 
     pub fn set_scalar(&mut self, key: &str, raw_val: &str) {
-        let val = if raw_val.eq_ignore_ascii_case("true") {
+        let trimmed = raw_val.trim();
+        let val = if trimmed.eq_ignore_ascii_case("true") {
             Amf3Val::Bool(true)
-        } else if raw_val.eq_ignore_ascii_case("false") {
+        } else if trimmed.eq_ignore_ascii_case("false") {
             Amf3Val::Bool(false)
-        } else if let Ok(i) = raw_val.trim().parse::<i32>() {
+        } else if let Ok(i) = trimmed.parse::<i32>() {
             Amf3Val::Int(i)
-        } else if let Ok(d) = raw_val.trim().parse::<f64>() {
-            Amf3Val::Double(d)
+        } else if let Ok(d) = trimmed.parse::<f64>() {
+            if d.is_finite() {
+                Amf3Val::Double(d)
+            } else {
+                Amf3Val::String(raw_val.to_string())
+            }
         } else {
             Amf3Val::String(raw_val.to_string())
         };
@@ -500,7 +532,44 @@ impl SolSaveEditor {
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         out.extend_from_slice(&body);
 
-        fs::write(&self.sol_path, out)?;
+        atomic_write(&self.sol_path, &out)?;
         Ok(self.sol_path.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sol_open_rejects_truncated_name_length_without_panic() {
+        let dir = std::env::temp_dir().join(format!("hgame_sol_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("truncated.sol");
+        // Valid TCSO magic at 6..10, but name_len = 5000 exceeds total length 22
+        let mut bytes = vec![0u8; 22];
+        bytes[6..10].copy_from_slice(b"TCSO");
+        bytes[16..18].copy_from_slice(&5000u16.to_be_bytes());
+        fs::write(&bad, &bytes).unwrap();
+        let err = SolSaveEditor::open(&bad, "test").err();
+        assert!(err.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sol_open_rejects_non_amf3_version() {
+        let dir = std::env::temp_dir().join(format!("hgame_sol_amf0_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("amf0.sol");
+        let mut bytes = vec![0u8; 24];
+        bytes[6..10].copy_from_slice(b"TCSO");
+        bytes[16..18].copy_from_slice(&1u16.to_be_bytes());
+        bytes[18] = b'a';
+        // AMF version = 0 (AMF0)
+        bytes[19..23].copy_from_slice(&0u32.to_be_bytes());
+        fs::write(&bad, &bytes).unwrap();
+        let err = SolSaveEditor::open(&bad, "test").err();
+        assert!(err.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

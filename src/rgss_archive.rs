@@ -79,6 +79,12 @@ pub fn read_rgss_archive(
             let file_size = (u32::from_le_bytes(buf4) ^ key) as usize;
             pos += 4;
             key = key.wrapping_mul(7).wrapping_add(3);
+            if pos
+                .checked_add(file_size as u64)
+                .is_none_or(|end| end > total_len)
+            {
+                break;
+            }
 
             let want = targets.is_none_or(|set| set.contains(&norm));
             if want {
@@ -94,6 +100,8 @@ pub fn read_rgss_archive(
             pos += file_size as u64;
         }
     } else if ver == 3 {
+        let total_len = f.seek(SeekFrom::End(0))?;
+        f.seek(SeekFrom::Start(8))?;
         let mut seed_buf = [0u8; 4];
         f.read_exact(&mut seed_buf)?;
         let seed = u32::from_le_bytes(seed_buf);
@@ -116,7 +124,12 @@ pub fn read_rgss_archive(
                 (u32::from_le_bytes([entry_buf[12], entry_buf[13], entry_buf[14], entry_buf[15]])
                     ^ base_key) as usize;
 
-            if off == 0 || nlen > 1024 {
+            if off == 0
+                || nlen > 1024
+                || (off as u64)
+                    .checked_add(sz as u64)
+                    .is_none_or(|end| end > total_len)
+            {
                 break;
             }
             let mut nbuf = vec![0u8; nlen];
@@ -143,4 +156,30 @@ pub fn read_rgss_archive(
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_rgssad_v1_huge_size_does_not_oom() {
+        let dir = std::env::temp_dir().join(format!("hgame_rgss_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("corrupt.rgssad");
+        // Build a v1 header + 1-byte name "a" + bogus huge file_size (0x7FFF_FFFF)
+        let mut key: u32 = 0xDEAD_CAFE;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RGSSAD\x00\x01");
+        bytes.extend_from_slice(&(1u32 ^ key).to_le_bytes());
+        key = key.wrapping_mul(7).wrapping_add(3);
+        bytes.push(b'a' ^ (key & 0xFF) as u8);
+        key = key.wrapping_mul(7).wrapping_add(3);
+        bytes.extend_from_slice(&(0x7FFF_FFFFu32 ^ key).to_le_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+
+        let res = read_rgss_archive(&p, None).expect("must not panic or OOM");
+        assert!(res.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
