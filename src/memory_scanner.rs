@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -52,6 +52,17 @@ impl ScanValueType {
         }
     }
 
+    pub fn to_str_key(self) -> &'static str {
+        match self {
+            Self::Int32 => "int32",
+            Self::RgssFixnum => "rgss_fixnum",
+            Self::Int16 => "int16",
+            Self::Int64 => "int64",
+            Self::Float => "float",
+            Self::Double => "double",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Int32 => "Int32 (4 bytes)",
@@ -71,17 +82,56 @@ impl ScanValueType {
         }
     }
 
-    pub fn pack(self, val: f64) -> Vec<u8> {
+    pub fn try_pack(self, val: f64) -> Option<([u8; 8], usize)> {
+        if !val.is_finite() {
+            return None;
+        }
+        let t = val.trunc();
+        let mut out = [0u8; 8];
         match self {
             Self::RgssFixnum => {
-                let raw_i = ((val as i64) << 1) | 1;
-                (raw_i as i32).to_le_bytes().to_vec()
+                let min_v = -(1_i64 << 30);
+                let max_v = (1_i64 << 30) - 1;
+                if t < min_v as f64 || t > max_v as f64 {
+                    return None;
+                }
+                let raw_i = ((t as i64) << 1) | 1;
+                out[..4].copy_from_slice(&(raw_i as i32).to_le_bytes());
+                Some((out, 4))
             }
-            Self::Int32 => (val as i32).to_le_bytes().to_vec(),
-            Self::Int16 => (val as i16).to_le_bytes().to_vec(),
-            Self::Int64 => (val as i64).to_le_bytes().to_vec(),
-            Self::Float => (val as f32).to_le_bytes().to_vec(),
-            Self::Double => val.to_le_bytes().to_vec(),
+            Self::Int16 => {
+                if t < i16::MIN as f64 || t > i16::MAX as f64 {
+                    return None;
+                }
+                out[..2].copy_from_slice(&(t as i16).to_le_bytes());
+                Some((out, 2))
+            }
+            Self::Int32 => {
+                if t < i32::MIN as f64 || t > i32::MAX as f64 {
+                    return None;
+                }
+                out[..4].copy_from_slice(&(t as i32).to_le_bytes());
+                Some((out, 4))
+            }
+            Self::Int64 => {
+                if t < i64::MIN as f64 || t > 9223372036854774784.0_f64 {
+                    return None;
+                }
+                out.copy_from_slice(&(t as i64).to_le_bytes());
+                Some((out, 8))
+            }
+            Self::Float => {
+                let f = val as f32;
+                if !f.is_finite() {
+                    return None;
+                }
+                out[..4].copy_from_slice(&f.to_le_bytes());
+                Some((out, 4))
+            }
+            Self::Double => {
+                out.copy_from_slice(&val.to_le_bytes());
+                Some((out, 8))
+            }
         }
     }
 
@@ -107,13 +157,13 @@ impl ScanValueType {
             }
             Self::Float if raw.len() >= 4 => {
                 let v = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                Some(((v as f64) * 10000.0).round() / 10000.0)
+                Some(v as f64)
             }
             Self::Double if raw.len() >= 8 => {
                 let v = f64::from_le_bytes([
                     raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
                 ]);
-                Some((v * 10000.0).round() / 10000.0)
+                Some(v)
             }
             _ => None,
         }
@@ -248,22 +298,21 @@ fn write_value_with_handle(
     value: f64,
     vtype: ScanValueType,
 ) -> bool {
-    if !value.is_finite() {
+    let Some((pat_buf, pat_len)) = vtype.try_pack(value) else {
         return false;
-    }
-    let payload = vtype.pack(value);
+    };
     let mut written: usize = 0;
-    // SAFETY: `hproc.0` is a valid persistent process handle; `payload` lives for the call.
+    // SAFETY: `hproc.0` is a valid persistent process handle; `pat_buf` lives for the call.
     let ok = unsafe {
         WriteProcessMemory(
             hproc.0,
             address as *const c_void,
-            payload.as_ptr() as *const c_void,
-            payload.len(),
+            pat_buf.as_ptr() as *const c_void,
+            pat_len,
             &mut written,
         )
     };
-    ok != 0 && written == payload.len()
+    ok != 0 && written == pat_len
 }
 
 pub struct MemoryScanner {
@@ -272,22 +321,52 @@ pub struct MemoryScanner {
     pub candidates: Vec<ScanCandidate>,
     proc_handle: Option<Arc<SafeHandle>>,
     frozen: Arc<Mutex<HashMap<usize, FrozenEntry>>>,
+    freeze_cvar: Arc<Condvar>,
     stop_flag: Arc<AtomicBool>,
     freeze_started: AtomicBool,
 }
 
 impl MemoryScanner {
-    pub fn new(pid: u32, value_type: ScanValueType) -> Self {
-        let proc_handle = open_process_rw(pid).ok().map(Arc::new);
-        Self {
+    pub fn try_new(
+        pid: u32,
+        expected_exe: Option<&str>,
+        value_type: ScanValueType,
+    ) -> CheatResult<Self> {
+        if let Some(exp) = expected_exe {
+            let procs = list_running_processes(false);
+            let matched = procs
+                .iter()
+                .find(|p| p.pid == pid && p.name.eq_ignore_ascii_case(exp));
+            if matched.is_none() {
+                return Err(CheatError::Memory(format!(
+                    "目標進程 PID={pid} ({exp}) 已結束或已被替換，請重新整理進程清單"
+                )));
+            }
+        }
+        let handle = open_process_rw(pid)?;
+        Ok(Self {
             pid,
             value_type,
             candidates: Vec::new(),
-            proc_handle,
+            proc_handle: Some(Arc::new(handle)),
             frozen: Arc::new(Mutex::new(HashMap::new())),
+            freeze_cvar: Arc::new(Condvar::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
             freeze_started: AtomicBool::new(false),
-        }
+        })
+    }
+
+    pub fn new(pid: u32, value_type: ScanValueType) -> Self {
+        Self::try_new(pid, None, value_type).unwrap_or_else(|_| Self {
+            pid,
+            value_type,
+            candidates: Vec::new(),
+            proc_handle: None,
+            frozen: Arc::new(Mutex::new(HashMap::new())),
+            freeze_cvar: Arc::new(Condvar::new()),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            freeze_started: AtomicBool::new(false),
+        })
     }
 
     fn ensure_handle(&self) -> CheatResult<Arc<SafeHandle>> {
@@ -306,22 +385,43 @@ impl MemoryScanner {
         )))
     }
 
-    fn ensure_freeze_worker(&self) {
+    fn ensure_freeze_worker(&self) -> bool {
         if self
             .freeze_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return;
+            return self
+                .proc_handle
+                .as_ref()
+                .is_some_and(|h| is_process_alive(h));
         }
         let Ok(hproc) = self.ensure_handle() else {
             self.freeze_started.store(false, Ordering::Release);
-            return;
+            return false;
         };
         let frozen_bg = Arc::clone(&self.frozen);
+        let cvar_bg = Arc::clone(&self.freeze_cvar);
         let stop_bg = Arc::clone(&self.stop_flag);
         thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
+            let mut snapshot: Vec<(usize, ScanValueType, f64)> = Vec::new();
+            loop {
+                let Ok(mut map) = frozen_bg.lock() else {
+                    break;
+                };
+                while map.is_empty() && !stop_bg.load(Ordering::Acquire) {
+                    map = match cvar_bg.wait(map) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                snapshot.clear();
+                snapshot.extend(map.iter().map(|(&addr, e)| (addr, e.value_type, e.value)));
+                drop(map);
+
                 if !is_process_alive(&hproc) {
                     // Target exited: clear freezes and terminate worker to guarantee zero PID reuse risk
                     if let Ok(mut map) = frozen_bg.lock() {
@@ -329,19 +429,20 @@ impl MemoryScanner {
                     }
                     break;
                 }
-                let snapshot: Vec<(usize, ScanValueType, f64)> = match frozen_bg.lock() {
-                    Ok(map) => map
-                        .iter()
-                        .map(|(&addr, e)| (addr, e.value_type, e.value))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-                for (addr, vt, val) in snapshot {
+                for &(addr, vt, val) in &snapshot {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let _ = write_value_with_handle(&hproc, addr, val, vt);
                 }
-                thread::sleep(Duration::from_millis(100));
+                if let Ok(map) = frozen_bg.lock() {
+                    if !stop_bg.load(Ordering::Relaxed) {
+                        let _ = cvar_bg.wait_timeout(map, Duration::from_millis(100));
+                    }
+                }
             }
         });
+        true
     }
 
     pub fn first_scan(
@@ -381,9 +482,16 @@ impl MemoryScanner {
         max_results: usize,
     ) -> Vec<ScanCandidate> {
         const CHUNK_SIZE: usize = 4 * 1024 * 1024;
-        let pattern = vtype.pack(target_value);
-        let pat_len = pattern.len();
+        let Some((pat_buf, pat_len)) = vtype.try_pack(target_value) else {
+            return Vec::new();
+        };
+        let pattern = &pat_buf[..pat_len];
         let step = if aligned { vtype.size() } else { 1 };
+        let overlap = if aligned {
+            0
+        } else {
+            pat_len.saturating_sub(1)
+        };
         let is_float = matches!(vtype, ScanValueType::Float | ScanValueType::Double);
 
         let mut results = Vec::new();
@@ -409,43 +517,56 @@ impl MemoryScanner {
             {
                 let mut offset = 0usize;
                 while offset < size && results.len() < max_results {
+                    let Some(chunk_addr) = base.checked_add(offset) else {
+                        break;
+                    };
                     let chunk_len = (size - offset).min(CHUNK_SIZE);
                     let mut bytes_read: usize = 0;
                     // SAFETY: `buf` has length `CHUNK_SIZE >= chunk_len`.
-                    let ok = unsafe {
+                    let _ = unsafe {
                         ReadProcessMemory(
                             hproc.0,
-                            (base + offset) as *const c_void,
+                            chunk_addr as *const c_void,
                             buf.as_mut_ptr() as *mut c_void,
                             chunk_len,
                             &mut bytes_read,
                         )
                     };
-                    if ok != 0 && bytes_read >= pat_len {
-                        let slice = &buf[..bytes_read];
+                    let valid_len = bytes_read.min(chunk_len);
+                    if valid_len >= pat_len {
+                        let slice = &buf[..valid_len];
                         let mut i = 0usize;
                         while i + pat_len <= slice.len() {
-                            let matched = if is_float {
-                                vtype.unpack(&slice[i..i + pat_len]).is_some_and(|v| {
-                                    v.is_finite() && (v - target_value).abs() < 0.01
-                                })
+                            let matched_val = if is_float {
+                                vtype
+                                    .unpack(&slice[i..i + pat_len])
+                                    .filter(|&v| v.is_finite() && (v - target_value).abs() < 0.01)
+                            } else if &slice[i..i + pat_len] == pattern {
+                                Some(target_value)
                             } else {
-                                &slice[i..i + pat_len] == pattern.as_slice()
+                                None
                             };
-                            if matched {
-                                results.push(ScanCandidate {
-                                    address: base + offset + i,
-                                    prev_value: target_value,
-                                    current_value: target_value,
-                                });
-                                if results.len() >= max_results {
-                                    break;
+                            if let Some(actual_val) = matched_val {
+                                if let Some(cand_addr) = chunk_addr.checked_add(i) {
+                                    results.push(ScanCandidate {
+                                        address: cand_addr,
+                                        prev_value: actual_val,
+                                        current_value: actual_val,
+                                    });
+                                    if results.len() >= max_results {
+                                        break;
+                                    }
                                 }
                             }
                             i += step;
                         }
                     }
-                    offset += chunk_len;
+                    let adv = if offset + chunk_len >= size || bytes_read <= overlap {
+                        chunk_len
+                    } else {
+                        bytes_read.saturating_sub(overlap).max(step)
+                    };
+                    offset = offset.saturating_add(adv);
                 }
             }
             let next_addr = base.saturating_add(size);
@@ -483,85 +604,179 @@ impl MemoryScanner {
 
     pub(crate) fn run_next_scan_on_handle(
         hproc: &SafeHandle,
-        candidates: Vec<ScanCandidate>,
+        mut candidates: Vec<ScanCandidate>,
         vtype: ScanValueType,
         target_value: Option<f64>,
         comparison: ScanComparison,
     ) -> Vec<ScanCandidate> {
-        let sz = vtype.size();
-        let mut buf = vec![0u8; sz];
         let mut kept = Vec::new();
-
-        for mut cand in candidates {
-            let mut bytes_read: usize = 0;
-            // SAFETY: `hproc.0` is a valid persistent process handle.
-            let ok = unsafe {
-                ReadProcessMemory(
-                    hproc.0,
-                    cand.address as *const c_void,
-                    buf.as_mut_ptr() as *mut c_void,
-                    sz,
-                    &mut bytes_read,
-                )
-            };
-            if ok != 0 && bytes_read == sz {
-                if vtype == ScanValueType::RgssFixnum {
-                    let raw_int = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                    if (raw_int & 1) == 0 {
-                        continue;
-                    }
-                }
-                if let Some(cur) = vtype.unpack(&buf) {
-                    let matched = match comparison {
-                        ScanComparison::Exact => {
-                            if let Some(tv) = target_value {
-                                match vtype {
-                                    ScanValueType::Float | ScanValueType::Double => {
-                                        cur.is_finite() && (cur - tv).abs() < 0.01
-                                    }
-                                    _ => (cur as i64) == (tv as i64),
-                                }
-                            } else {
-                                false
+        Self::read_candidates_coalesced(hproc, &mut candidates, vtype, |mut cand, cur| {
+            let matched = match comparison {
+                ScanComparison::Exact => {
+                    if let Some(tv) = target_value {
+                        match vtype {
+                            ScanValueType::Float | ScanValueType::Double => {
+                                cur.is_finite() && (cur - tv).abs() < 0.01
                             }
+                            _ => (cur as i64) == (tv as i64),
                         }
-                        ScanComparison::Increased => cur > cand.current_value,
-                        ScanComparison::Decreased => cur < cand.current_value,
-                        ScanComparison::Changed => (cur - cand.current_value).abs() > f64::EPSILON,
-                        ScanComparison::Unchanged => {
-                            (cur - cand.current_value).abs() <= f64::EPSILON
-                        }
-                    };
-                    if matched {
-                        cand.prev_value = cand.current_value;
-                        cand.current_value = cur;
-                        kept.push(cand);
+                    } else {
+                        false
                     }
                 }
+                ScanComparison::Increased => cur > cand.current_value,
+                ScanComparison::Decreased => cur < cand.current_value,
+                ScanComparison::Changed => (cur - cand.current_value).abs() > f64::EPSILON,
+                ScanComparison::Unchanged => (cur - cand.current_value).abs() <= f64::EPSILON,
+            };
+            if matched {
+                cand.prev_value = cand.current_value;
+                cand.current_value = cur;
+                kept.push(cand);
             }
-        }
+        });
         kept
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn run_refresh_on_handle(
+        hproc: &SafeHandle,
+        mut candidates: Vec<ScanCandidate>,
+        vtype: ScanValueType,
+    ) -> Vec<ScanCandidate> {
+        let mut refreshed = Vec::with_capacity(candidates.len());
+        Self::read_candidates_coalesced(hproc, &mut candidates, vtype, |mut cand, cur| {
+            cand.prev_value = cand.current_value;
+            cand.current_value = cur;
+            refreshed.push(cand);
+        });
+        refreshed
+    }
+
+    fn read_candidates_coalesced<F>(
+        hproc: &SafeHandle,
+        candidates: &mut [ScanCandidate],
+        vtype: ScanValueType,
+        mut on_val: F,
+    ) where
+        F: FnMut(ScanCandidate, f64),
+    {
+        const COALESCE_WINDOW: usize = 16 * 1024;
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_by_key(|c| c.address);
+        let sz = vtype.size();
+        let mut cluster_buf = vec![0u8; COALESCE_WINDOW];
+        let mut single_buf = vec![0u8; sz];
+        let mut i = 0;
+
+        while i < candidates.len() {
+            let start_addr = candidates[i].address;
+            let mut end_idx = i + 1;
+            let mut max_end = start_addr.saturating_add(sz);
+            while end_idx < candidates.len() {
+                let next_end = candidates[end_idx].address.saturating_add(sz);
+                if next_end.saturating_sub(start_addr) <= COALESCE_WINDOW {
+                    max_end = max_end.max(next_end);
+                    end_idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let span = max_end.saturating_sub(start_addr);
+            let mut bytes_read: usize = 0;
+            // SAFETY: `hproc.0` is a valid persistent process handle; `cluster_buf.len() >= span`.
+            if end_idx - i > 1 && span <= COALESCE_WINDOW {
+                unsafe {
+                    ReadProcessMemory(
+                        hproc.0,
+                        start_addr as *const c_void,
+                        cluster_buf.as_mut_ptr() as *mut c_void,
+                        span,
+                        &mut bytes_read,
+                    );
+                }
+            }
+
+            for cand in &candidates[i..end_idx] {
+                let rel = cand.address - start_addr;
+                let slice_opt = if bytes_read > 0 && rel.saturating_add(sz) <= bytes_read {
+                    Some(&cluster_buf[rel..rel + sz])
+                } else {
+                    let mut one_read: usize = 0;
+                    // SAFETY: `hproc.0` is valid and `single_buf` has length `sz`.
+                    let ok = unsafe {
+                        ReadProcessMemory(
+                            hproc.0,
+                            cand.address as *const c_void,
+                            single_buf.as_mut_ptr() as *mut c_void,
+                            sz,
+                            &mut one_read,
+                        )
+                    };
+                    if ok != 0 && one_read == sz {
+                        Some(single_buf.as_slice())
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(raw) = slice_opt {
+                    if vtype == ScanValueType::RgssFixnum {
+                        let raw_int = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        if (raw_int & 1) == 0 {
+                            continue;
+                        }
+                    }
+                    if let Some(cur) = vtype.unpack(raw) {
+                        on_val(cand.clone(), cur);
+                    }
+                }
+            }
+            i = end_idx;
+        }
+    }
+
+    pub fn write_many(
+        &self,
+        addresses: &[usize],
+        value: f64,
+        vtype: Option<ScanValueType>,
+    ) -> usize {
+        if !value.is_finite() {
+            return 0;
+        }
+        let Ok(hproc) = self.ensure_handle() else {
+            return 0;
+        };
+        let vt = vtype.unwrap_or(self.value_type);
+        let mut ok_cnt = 0usize;
+        for &addr in addresses {
+            if write_value_with_handle(&hproc, addr, value, vt) {
+                ok_cnt += 1;
+            }
+        }
+        ok_cnt
+    }
+
     pub fn read_value(&self, address: usize, vtype: Option<ScanValueType>) -> Option<f64> {
+        let hproc = self.ensure_handle().ok()?;
         let vt = vtype.unwrap_or(self.value_type);
         let sz = vt.size();
-        let hproc = self.ensure_handle().ok()?;
-        let mut buf = vec![0u8; sz];
-        let mut bytes_read: usize = 0;
-        // SAFETY: `hproc.0` is a valid persistent process handle.
+        let mut buf = [0u8; 8];
+        let mut read = 0usize;
         let ok = unsafe {
             ReadProcessMemory(
                 hproc.0,
                 address as *const c_void,
                 buf.as_mut_ptr() as *mut c_void,
                 sz,
-                &mut bytes_read,
+                &mut read,
             )
         };
-        if ok != 0 && bytes_read == sz {
-            vt.unpack(&buf)
+        if ok != 0 && read == sz {
+            vt.unpack(&buf[..sz])
         } else {
             None
         }
@@ -580,11 +795,14 @@ impl MemoryScanner {
         value: f64,
         label: String,
         vtype: Option<ScanValueType>,
-    ) {
+    ) -> bool {
         if !value.is_finite() {
-            return;
+            return false;
         }
         let vt = vtype.unwrap_or(self.value_type);
+        if vt.try_pack(value).is_none() {
+            return false;
+        }
         if let Ok(mut map) = self.frozen.lock() {
             map.insert(
                 address,
@@ -595,14 +813,28 @@ impl MemoryScanner {
                 },
             );
         }
-        let _ = self.write_value(address, value, Some(vt));
-        self.ensure_freeze_worker();
+        let wrote = self.write_value(address, value, Some(vt));
+        if !wrote || !self.ensure_freeze_worker() {
+            if let Ok(mut map) = self.frozen.lock() {
+                map.remove(&address);
+            }
+            return false;
+        }
+        // Hold `self.frozen` across notify to prevent a lost wakeup with the condvar wait loop.
+        if let Ok(_guard) = self.frozen.lock() {
+            self.freeze_cvar.notify_all();
+        }
+        true
     }
 
     pub fn unfreeze_address(&self, address: usize) {
         if let Ok(mut map) = self.frozen.lock() {
             map.remove(&address);
         }
+    }
+
+    pub fn frozen_count(&self) -> usize {
+        self.frozen.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn frozen_list(&self) -> Vec<(usize, FrozenEntry)> {
@@ -619,8 +851,11 @@ impl MemoryScanner {
 
 impl Drop for MemoryScanner {
     fn drop(&mut self) {
-        // Non-blocking signal: background freeze worker exits cleanly on next tick without stalling UI
-        self.stop_flag.store(true, Ordering::Relaxed);
+        // Non-blocking signal: hold `self.frozen` while notifying to prevent a lost wakeup.
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(_guard) = self.frozen.lock() {
+            self.freeze_cvar.notify_all();
+        }
     }
 }
 
@@ -653,5 +888,54 @@ mod tests {
         assert!(scanner.write_value(ptr, 999_999.0, None));
         let after = unsafe { std::ptr::read_volatile(&target) };
         assert_eq!(after, 999_999);
+    }
+
+    #[test]
+    fn test_coalesced_next_scan_and_refresh() {
+        let mut vals: [i32; 4] = [111_222_333, 444_555_666, 111_222_333, 777_888_999];
+        let a0 = &vals[0] as *const i32 as usize;
+        let a2 = &vals[2] as *const i32 as usize;
+        let scanner = MemoryScanner::new(std::process::id(), ScanValueType::Int32);
+        let hproc = scanner.ensure_handle().unwrap();
+
+        let cands = vec![
+            ScanCandidate {
+                address: a2,
+                prev_value: 111_222_333.0,
+                current_value: 111_222_333.0,
+            },
+            ScanCandidate {
+                address: a0,
+                prev_value: 111_222_333.0,
+                current_value: 111_222_333.0,
+            },
+        ];
+
+        unsafe {
+            std::ptr::write_volatile(&mut vals[0], 111_222_400);
+            std::ptr::write_volatile(&mut vals[2], 111_222_333);
+        }
+        let refreshed = MemoryScanner::run_refresh_on_handle(&hproc, cands, ScanValueType::Int32);
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].address, a0);
+        assert_eq!(refreshed[0].current_value, 111_222_400.0);
+
+        let increased = MemoryScanner::run_next_scan_on_handle(
+            &hproc,
+            vec![ScanCandidate {
+                address: a0,
+                prev_value: 111_222_333.0,
+                current_value: 111_222_333.0,
+            }],
+            ScanValueType::Int32,
+            None,
+            ScanComparison::Increased,
+        );
+        assert_eq!(increased.len(), 1);
+        assert_eq!(scanner.write_many(&[a0, a2], 42.0, None), 2);
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(&vals[0]), 42);
+            assert_eq!(std::ptr::read_volatile(&vals[2]), 42);
+        }
     }
 }

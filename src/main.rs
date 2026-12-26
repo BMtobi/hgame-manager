@@ -1,31 +1,38 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backup;
+mod catalog;
+mod cloud_sync;
 mod cover_manager;
 mod error;
 mod game_scanner;
 mod gui;
 mod live_hook;
 mod lzstring;
+mod memory_bookmarks;
 mod memory_scanner;
 mod metadata;
 mod rb_marshal;
 mod rgss_archive;
 mod save_es3;
+mod save_godot;
 mod save_rgss;
 mod save_rmmv_mz;
 mod save_sol;
 mod save_tyrano;
+mod save_unity_prefs;
+mod save_unreal;
 
 use std::env;
 use std::path::PathBuf;
 
 use anyhow::Result;
 
+use crate::cloud_sync::export_owned_catalog_safe;
 use crate::game_scanner::{find_default_hgame_root, scan_hgame_library};
 use crate::live_hook::install_live_hook;
 use crate::memory_scanner::{MemoryScanner, ScanComparison, ScanValueType};
-use crate::metadata::{format_detail_title, load_metadata};
+use crate::metadata::{format_detail_title, load_metadata, load_metadata_checked};
 use crate::save_es3::UnityEs3SaveEditor;
 use crate::save_rgss::RgssSaveEditor;
 use crate::save_rmmv_mz::RmmvMzSaveEditor;
@@ -76,6 +83,29 @@ fn run_cli_install_all() {
         }
     }
     println!("Done. Installed hooks for {ok_cnt} games.");
+}
+
+fn run_cli_export_owned() -> Result<()> {
+    let (meta, err) = load_metadata_checked();
+    let loaded_ok = err.is_none();
+    if let Some(msg) = &err {
+        eprintln!("{msg}");
+    }
+    let report = export_owned_catalog_safe(&meta, loaded_ok)?;
+    println!(
+        "=== Export Owned Catalog ===\n  exported={}\n  dlsite={} | steam={} | ra={}\n  changed={}\n  csv={}\n  md={}",
+        report.exported_count,
+        report.dlsite_count,
+        report.steam_count,
+        report.ra_count,
+        report.changed,
+        report.csv_path.display(),
+        report.md_path.display()
+    );
+    for w in &report.warnings {
+        println!("  [WARN] {w}");
+    }
+    Ok(())
 }
 
 fn run_cli_self_test() -> Result<()> {
@@ -276,8 +306,21 @@ fn main() -> Result<()> {
         run_cli_install_all();
         return Ok(());
     }
+    if args.iter().any(|a| a == "--export-owned") {
+        return run_cli_export_owned();
+    }
     if args.iter().any(|a| a == "--test") {
         return run_cli_self_test();
     }
-    gui::run_gui()
+    let force_glow = args.iter().any(|a| a == "--glow");
+    if let Err(e) = gui::run_gui(force_glow) {
+        let log_path = backup::app_root().join("crash.log");
+        let msg = format!(
+            "[{}] ERROR: {e:?}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let _ = std::fs::write(&log_path, msg.as_bytes());
+        return Err(e);
+    }
+    Ok(())
 }

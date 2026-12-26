@@ -10,7 +10,7 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
 
-use crate::backup::create_save_backup;
+use crate::backup::{atomic_write, create_save_backup};
 use crate::error::{CheatError, CheatResult};
 use crate::lzstring::{compress_to_base64, decompress_from_base64};
 
@@ -229,20 +229,20 @@ pub fn save_rm_save_file(
             enc.write_all(json_str.as_bytes())?;
             let comp = enc.finish()?;
             let utf8_latin1: String = comp.into_iter().map(|b| b as char).collect();
-            fs::write(save_path, utf8_latin1.as_bytes())?;
+            atomic_write(save_path, utf8_latin1.as_bytes())?;
         }
         RmSaveFormat::RmmzRaw => {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(json_str.as_bytes())?;
             let comp = enc.finish()?;
-            fs::write(save_path, comp)?;
+            atomic_write(save_path, &comp)?;
         }
         RmSaveFormat::Json => {
-            fs::write(save_path, json_str.as_bytes())?;
+            atomic_write(save_path, json_str.as_bytes())?;
         }
         RmSaveFormat::Rmmv => {
             let b64 = compress_to_base64(&json_str);
-            fs::write(save_path, b64.as_bytes())?;
+            atomic_write(save_path, b64.as_bytes())?;
         }
     }
     Ok(save_path.to_path_buf())
@@ -388,36 +388,36 @@ impl RmmvMzSaveEditor {
 
         if let Some(target_mhp) = mhp {
             if let Some(b) = bmhp {
-                cur_pp[0] = target_mhp - b;
+                cur_pp[0] = target_mhp.saturating_sub(b);
             } else {
-                cur_pp[0] += target_mhp - old_hp;
+                cur_pp[0] = cur_pp[0].saturating_add(target_mhp.saturating_sub(old_hp));
             }
         } else if sync_max {
             if let Some(new_hp) = hp {
                 if let Some(b) = bmhp {
-                    if new_hp > b + cur_pp[0] || param_plus.is_none() {
-                        cur_pp[0] = new_hp - b;
+                    if new_hp > b.saturating_add(cur_pp[0]) || param_plus.is_none() {
+                        cur_pp[0] = new_hp.saturating_sub(b);
                     }
                 } else if new_hp > old_hp {
-                    cur_pp[0] += new_hp - old_hp;
+                    cur_pp[0] = cur_pp[0].saturating_add(new_hp.saturating_sub(old_hp));
                 }
             }
         }
 
         if let Some(target_mmp) = mmp {
             if let Some(b) = bmmp {
-                cur_pp[1] = target_mmp - b;
+                cur_pp[1] = target_mmp.saturating_sub(b);
             } else {
-                cur_pp[1] += target_mmp - old_mp;
+                cur_pp[1] = cur_pp[1].saturating_add(target_mmp.saturating_sub(old_mp));
             }
         } else if sync_max {
             if let Some(new_mp) = mp {
                 if let Some(b) = bmmp {
-                    if new_mp > b + cur_pp[1] || param_plus.is_none() {
-                        cur_pp[1] = new_mp - b;
+                    if new_mp > b.saturating_add(cur_pp[1]) || param_plus.is_none() {
+                        cur_pp[1] = new_mp.saturating_sub(b);
                     }
                 } else if new_mp > old_mp {
-                    cur_pp[1] += new_mp - old_mp;
+                    cur_pp[1] = cur_pp[1].saturating_add(new_mp.saturating_sub(old_mp));
                 }
             }
         }
@@ -509,7 +509,11 @@ impl RmmvMzSaveEditor {
         let parsed = if let Ok(i) = raw_val.trim().parse::<i64>() {
             json!(i)
         } else if let Ok(f) = raw_val.trim().parse::<f64>() {
-            json!(f)
+            if f.is_finite() {
+                json!(f)
+            } else {
+                json!(raw_val)
+            }
         } else {
             json!(raw_val)
         };

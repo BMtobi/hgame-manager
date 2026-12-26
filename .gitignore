@@ -6,9 +6,18 @@
 # Local user data & generated assets (never commit personal libraries)
 /covers/
 /backups/
+/sync/
 game_metadata.json
 cheat_config.json
+library_cache.json
+crash.log
 *.exe
+
+# Personal imported catalog lists
+HGame整理清單-*.csv
+HGame整理清單-*.md
+steam-adult-patch-list.*
+steam-dlsite-crossref*
 
 # IDE & OS
 .vscode/

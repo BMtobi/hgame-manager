@@ -1,3 +1,4 @@
+# encoding: utf-8
 # === MTOOL_RGSS_CHEAT_HOOK_START ===
 # Universal RGSS1/2/3 (RMXP / RMVX / VXAce) Live Cheat Hook & External GUI Bridge
 # Hotkeys: F5 (+Gold/Lv/Heal), F6 (Toggle NoClip), F7 (Toggle GodMode), F8 (Instant Kill Enemies), F9 (Cycle EXP/Gold Mult 1x->5x->10x)
@@ -5,6 +6,7 @@ unless defined?($mtool_rgss_hook_loaded)
   $mtool_rgss_hook_loaded = true
   $mtool_god_mode = false
   $mtool_noclip = false
+  $mtool_no_encounter = false
   $mtool_exp_mult = 1.0
   $mtool_gold_mult = 1.0
   $mtool_mult_hooked = false
@@ -22,6 +24,24 @@ unless defined?($mtool_rgss_hook_loaded)
       return true
     end
     false
+  end
+
+  def mtool_replace_file(src, dst)
+    File.rename(src, dst)
+    true
+  rescue Exception
+    begin
+      File.delete(dst) if File.exist?(dst)
+      File.rename(src, dst)
+      true
+    rescue Exception
+      false
+    end
+  end
+
+  def mtool_party_members
+    return [] unless $game_party
+    $game_party.respond_to?(:members) ? $game_party.members : ($game_party.respond_to?(:actors) ? $game_party.actors : [])
   end
 
   def mtool_play_se
@@ -80,8 +100,7 @@ unless defined?($mtool_rgss_hook_loaded)
       # F5 (0x74): Gold +100000, Party Lv +5, Full Heal
       if mtool_key_triggered?(0x74) && $game_party
         $game_party.gain_gold(100000) if $game_party.respond_to?(:gain_gold)
-        acts = $game_party.respond_to?(:members) ? $game_party.members : ($game_party.respond_to?(:actors) ? $game_party.actors : [])
-        acts.each do |a|
+        mtool_party_members.each do |a|
           next unless a
           5.times { a.level_up if a.respond_to?(:level_up) }
           a.recover_all if a.respond_to?(:recover_all)
@@ -122,8 +141,7 @@ unless defined?($mtool_rgss_hook_loaded)
 
       # Enforce God Mode & No-Clip
       if $mtool_god_mode && $game_party
-        acts = $game_party.respond_to?(:members) ? $game_party.members : ($game_party.respond_to?(:actors) ? $game_party.actors : [])
-        acts.each do |a|
+        mtool_party_members.each do |a|
           next unless a
           a.hp = a.maxhp if a.respond_to?(:maxhp) && a.respond_to?(:hp=)
           a.hp = a.mhp if a.respond_to?(:mhp) && a.respond_to?(:hp=)
@@ -136,65 +154,86 @@ unless defined?($mtool_rgss_hook_loaded)
         $game_player.instance_variable_set(:@through, true)
       end
 
-      # Poll External GUI command bridge every 30 frames
+      if $mtool_no_encounter && $game_player
+        $game_player.instance_variable_set(:@encounter_count, 9999)
+      end
+
+      # Poll immutable per-command queue files every 30 frames
       if $mtool_frame_tick == 0
-        if FileTest.exist?(".mtool_rgss_cmd.txt")
-          lines = File.readlines(".mtool_rgss_cmd.txt")
-          File.delete(".mtool_rgss_cmd.txt") rescue nil
-          lines.each do |line|
-            parts = line.strip.split(":", 3)
-            cmd = parts[0]
-            if cmd == "GOLD" && $game_party
-              $game_party.instance_variable_set(:@gold, parts[1].to_i)
-              $mtool_last_cmd = "金錢=#{parts[1]}"
-            elsif cmd == "EXPMULT"
-              $mtool_exp_mult = [parts[1].to_f, 0.0].max
-              $mtool_last_cmd = "經驗倍率=#{$mtool_exp_mult}x"
-            elsif cmd == "GOLDMULT"
-              $mtool_gold_mult = [parts[1].to_f, 0.0].max
-              $mtool_last_cmd = "金錢倍率=#{$mtool_gold_mult}x"
-            elsif cmd == "GOD"
-              $mtool_god_mode = (parts[1] == "1")
-              $mtool_last_cmd = "無敵=#{$mtool_god_mode ? 'ON' : 'OFF'}"
-            elsif cmd == "NOCLIP"
-              $mtool_noclip = (parts[1] == "1")
-              $game_player.instance_variable_set(:@through, $mtool_noclip) if $game_player
-              $mtool_last_cmd = "穿牆=#{$mtool_noclip ? 'ON' : 'OFF'}"
-            elsif cmd == "VAR" && $game_variables
-              $game_variables[parts[1].to_i] = parts[2].to_i
-              $mtool_last_cmd = "變數##{parts[1]}=#{parts[2]}"
-            elsif cmd == "SW" && $game_switches
-              $game_switches[parts[1].to_i] = (parts[2] == "1")
-              $mtool_last_cmd = "開關##{parts[1]}=#{parts[2] == '1' ? 'ON' : 'OFF'}"
-            elsif cmd == "ALLITEMS" && $game_party && $data_items
-              cnt = parts[1].to_i
-              for i in 1...$data_items.size
-                next unless $data_items[i] && $data_items[i].name != ""
-                if $game_party.respond_to?(:gain_item)
-                  begin
-                    $game_party.gain_item($data_items[i], cnt)
-                  rescue ArgumentError
-                    $game_party.gain_item(i, cnt)
+        cmd_files = Dir.glob(".mtool_rgss_cmd_*.txt").sort
+        cmd_files.each do |cmd_path|
+          proc_path = cmd_path + ".proc"
+          next unless mtool_replace_file(cmd_path, proc_path)
+          begin
+            lines = File.readlines(proc_path)
+            lines.each do |line|
+              parts = line.strip.split(":", 3)
+              cmd = parts[0]
+              if cmd == "GOLD" && $game_party
+                $game_party.instance_variable_set(:@gold, parts[1].to_i)
+                $mtool_last_cmd = "GOLD=#{parts[1]}"
+              elsif cmd == "EXPMULT"
+                $mtool_exp_mult = [parts[1].to_f, 0.0].max
+                $mtool_last_cmd = "EXPMULT=#{$mtool_exp_mult}x"
+              elsif cmd == "GOLDMULT"
+                $mtool_gold_mult = [parts[1].to_f, 0.0].max
+                $mtool_last_cmd = "GOLDMULT=#{$mtool_gold_mult}x"
+              elsif cmd == "GOD"
+                $mtool_god_mode = (parts[1] == "1")
+                $mtool_last_cmd = "GOD=#{$mtool_god_mode ? 'ON' : 'OFF'}"
+              elsif cmd == "NOCLIP"
+                $mtool_noclip = (parts[1] == "1")
+                $game_player.instance_variable_set(:@through, $mtool_noclip) if $game_player
+                $mtool_last_cmd = "NOCLIP=#{$mtool_noclip ? 'ON' : 'OFF'}"
+              elsif cmd == "VAR" && $game_variables
+                $game_variables[parts[1].to_i] = parts[2].to_i
+                $mtool_last_cmd = "VAR##{parts[1]}=#{parts[2]}"
+              elsif cmd == "SW" && $game_switches
+                $game_switches[parts[1].to_i] = (parts[2] == "1")
+                $mtool_last_cmd = "SW##{parts[1]}=#{parts[2] == '1' ? 'ON' : 'OFF'}"
+              elsif cmd == "ALLITEMS" && $game_party
+                cnt = parts[1].to_i
+                [$data_items, $data_weapons, $data_armors].each do |db|
+                  next unless db
+                  for i in 1...db.size
+                    next unless db[i] && db[i].name != ""
+                    if $game_party.respond_to?(:gain_item)
+                      begin
+                        $game_party.gain_item(db[i], cnt)
+                      rescue ArgumentError
+                        $game_party.gain_item(i, cnt)
+                      end
+                    end
                   end
                 end
+                $mtool_last_cmd = "ALLITEMS x#{cnt}"
+              elsif cmd == "NOENC"
+                $mtool_no_encounter = (parts[1] == "1")
+                $mtool_last_cmd = "NOENC=#{$mtool_no_encounter ? 'ON' : 'OFF'}"
+              elsif cmd == "HEALALL"
+                mtool_party_members.each { |a| a.recover_all if a && a.respond_to?(:recover_all) }
+                $mtool_last_cmd = "HEALALL"
               end
-              $mtool_last_cmd = "全道具x#{cnt}"
             end
+            mtool_play_se
+          ensure
+            File.delete(proc_path) rescue nil
           end
-          mtool_play_se
         end
 
         if $game_party
           gold = $game_party.respond_to?(:gold) ? $game_party.gold : 0
-          acts = $game_party.respond_to?(:members) ? $game_party.members : ($game_party.respond_to?(:actors) ? $game_party.actors : [])
+          acts = mtool_party_members
           leader = acts[0]
           lv = leader ? leader.level : 0
           hp = leader ? leader.hp : 0
           mhp = leader ? (leader.respond_to?(:mhp) ? leader.mhp : (leader.respond_to?(:maxhp) ? leader.maxhp : 0)) : 0
           map_id = $game_map ? $game_map.map_id : 0
-          File.open(".mtool_rgss_state.json", "w") do |f|
-            f.write("{\"engine\":\"RGSS\",\"gold\":#{gold},\"mapId\":#{map_id},\"leaderLv\":#{lv},\"leaderHp\":#{hp},\"leaderMhp\":#{mhp},\"godMode\":#{$mtool_god_mode},\"noClip\":#{$mtool_noclip},\"expMult\":#{$mtool_exp_mult},\"goldMult\":#{$mtool_gold_mult},\"lastCmd\":\"#{$mtool_last_cmd}\"}")
+          safe_cmd = $mtool_last_cmd.to_s.gsub("\\", "\\\\").gsub("\"", "\\\"")
+          File.open(".mtool_rgss_state.json.tmp", "w") do |f|
+            f.write("{\"engine\":\"RGSS\",\"gold\":#{gold},\"mapId\":#{map_id},\"leaderLv\":#{lv},\"leaderHp\":#{hp},\"leaderMhp\":#{mhp},\"godMode\":#{$mtool_god_mode},\"noClip\":#{$mtool_noclip},\"noEncounter\":#{$mtool_no_encounter},\"expMult\":#{$mtool_exp_mult},\"goldMult\":#{$mtool_gold_mult},\"lastCmd\":\"#{safe_cmd}\"}")
           end
+          mtool_replace_file(".mtool_rgss_state.json.tmp", ".mtool_rgss_state.json")
         end
       end
     rescue Exception

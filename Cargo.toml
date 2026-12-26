@@ -1,14 +1,14 @@
 [package]
 name = "hgame_manager"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Hgame管理 — Rust 原生跨引擎遊戲庫管理、標籤系統、存檔編輯與即時修改器"
+description = "Hgame管理 — Rust 原生 Steam 風格跨平台遊戲庫管理、離線標籤系統、多引擎存檔編輯與即時修改工具"
 
 [dependencies]
 anyhow = "1"
 arboard = "3"
 chrono = "0.4"
-eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "glow", "default_fonts"] }
 egui = "0.29"
 encoding_rs = "0.8"
 flate2 = "1"
@@ -26,6 +26,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::backup::create_save_backup;
-use crate::error::CheatResult;
+use crate::backup::{atomic_write, create_save_backup};
+use crate::error::{CheatError, CheatResult};
 use crate::rb_marshal::{MarshalDoc, NodeId, RubyVal};
 use crate::rgss_archive::read_rgss_archive;
 use crate::save_rmmv_mz::{ActorInfo, ItemInfo, SwitchInfo, VarInfo};
@@ -241,6 +241,11 @@ impl RgssSaveEditor {
     pub fn open(save_path: &Path, game_dir: &Path, game_name: &str) -> CheatResult<Self> {
         let raw = fs::read(save_path)?;
         let doc = MarshalDoc::loads_all(&raw)?;
+        if doc.roots.is_empty() {
+            return Err(CheatError::SaveFormat(
+                "RGSS 存檔不包含有效的 Ruby Marshal 根物件".to_string(),
+            ));
+        }
         let db = RgssDatabase::load(game_dir);
 
         let mut party_id = None;
@@ -272,6 +277,12 @@ impl RgssSaveEditor {
                     }
                 }
             }
+        }
+        if party_id.is_none() && actors_id.is_none() && vars_id.is_none() && switches_id.is_none() {
+            return Err(CheatError::SaveFormat(
+                "RGSS 存檔缺少核心 Game_Party / Game_Actors / Game_Variables / Game_Switches 物件"
+                    .to_string(),
+            ));
         }
 
         Ok(Self {
@@ -342,7 +353,10 @@ impl RgssSaveEditor {
         if let Some(pp_id) = self.doc.obj_ivar(act_id, "param_plus") {
             match self.doc.get(pp_id).clone() {
                 RubyVal::Userdef { .. } => {
-                    let ints: Vec<i32> = bonuses.iter().map(|&v| v as i32).collect();
+                    let ints: Vec<i32> = bonuses
+                        .iter()
+                        .map(|&v| v.clamp(i16::MIN as i64, i16::MAX as i64) as i32)
+                        .collect();
                     self.doc.table_pack_1d(pp_id, &ints);
                     return;
                 }
@@ -519,36 +533,36 @@ impl RgssSaveEditor {
 
         if let Some(target_mhp) = mhp {
             if let Some(b) = bmhp {
-                cur_bonuses[0] = target_mhp - b;
+                cur_bonuses[0] = target_mhp.saturating_sub(b);
             } else {
-                cur_bonuses[0] += target_mhp - old_hp;
+                cur_bonuses[0] = cur_bonuses[0].saturating_add(target_mhp.saturating_sub(old_hp));
             }
         } else if sync_max {
             if let Some(new_hp) = hp {
                 if let Some(b) = bmhp {
-                    if new_hp > b + cur_bonuses[0] || param_plus.is_none() {
-                        cur_bonuses[0] = new_hp - b;
+                    if new_hp > b.saturating_add(cur_bonuses[0]) || param_plus.is_none() {
+                        cur_bonuses[0] = new_hp.saturating_sub(b);
                     }
                 } else if new_hp > old_hp {
-                    cur_bonuses[0] += new_hp - old_hp;
+                    cur_bonuses[0] = cur_bonuses[0].saturating_add(new_hp.saturating_sub(old_hp));
                 }
             }
         }
 
         if let Some(target_mmp) = mmp {
             if let Some(b) = bmmp {
-                cur_bonuses[1] = target_mmp - b;
+                cur_bonuses[1] = target_mmp.saturating_sub(b);
             } else {
-                cur_bonuses[1] += target_mmp - old_mp;
+                cur_bonuses[1] = cur_bonuses[1].saturating_add(target_mmp.saturating_sub(old_mp));
             }
         } else if sync_max {
             if let Some(new_mp) = mp {
                 if let Some(b) = bmmp {
-                    if new_mp > b + cur_bonuses[1] || param_plus.is_none() {
-                        cur_bonuses[1] = new_mp - b;
+                    if new_mp > b.saturating_add(cur_bonuses[1]) || param_plus.is_none() {
+                        cur_bonuses[1] = new_mp.saturating_sub(b);
                     }
                 } else if new_mp > old_mp {
-                    cur_bonuses[1] += new_mp - old_mp;
+                    cur_bonuses[1] = cur_bonuses[1].saturating_add(new_mp.saturating_sub(old_mp));
                 }
             }
         }
@@ -861,7 +875,7 @@ impl RgssSaveEditor {
             create_save_backup(&self.save_path, &self.game_name)?;
         }
         let raw = self.doc.dumps_all();
-        fs::write(&self.save_path, raw)?;
+        atomic_write(&self.save_path, &raw)?;
         Ok(self.save_path.clone())
     }
 }

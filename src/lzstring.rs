@@ -20,8 +20,9 @@ pub fn compress_to_base64(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let units: Vec<u16> = input.encode_utf16().collect();
-    let res = compress_core(&units, 6, |v| KEY_STR_BASE64[v as usize] as char);
+    let res = compress_core(input.encode_utf16(), 6, |v| {
+        KEY_STR_BASE64[v as usize] as char
+    });
     match res.len() % 4 {
         1 => format!("{res}==="),
         2 => format!("{res}=="),
@@ -30,13 +31,17 @@ pub fn compress_to_base64(input: &str) -> String {
     }
 }
 
-fn compress_core<F>(units: &[u16], bits_per_char: u32, get_char: F) -> String
+fn compress_core<I, F>(units: I, bits_per_char: u32, get_char: F) -> String
 where
+    I: Iterator<Item = u16>,
     F: Fn(u32) -> char,
 {
-    let mut dict: HashMap<Vec<u16>, u32> = HashMap::new();
-    let mut to_create: HashSet<Vec<u16>> = HashSet::new();
-    let mut w: Vec<u16> = Vec::new();
+    let mut single_dict: HashMap<u16, u32> = HashMap::new();
+    let mut to_create: HashSet<u16> = HashSet::new();
+    let mut pair_dict: HashMap<(u32, u16), u32> = HashMap::new();
+    // (code, Some(ch)) for a single-unit token that may still be in `to_create`;
+    // (code, None) for a multi-unit token already registered in `pair_dict`.
+    let mut w: Option<(u32, Option<u16>)> = None;
     let mut enlarge_in: u32 = 2;
     let mut dict_size: u32 = 3;
     let mut num_bits: u32 = 2;
@@ -58,20 +63,63 @@ where
         }
     };
 
-    for &c in units {
-        let c_key = vec![c];
-        if !dict.contains_key(&c_key) {
-            dict.insert(c_key.clone(), dict_size);
-            dict_size += 1;
-            to_create.insert(c_key);
+    for c in units {
+        let c_code = match single_dict.get(&c) {
+            Some(&code) => code,
+            None => {
+                let code = dict_size;
+                single_dict.insert(c, code);
+                dict_size += 1;
+                to_create.insert(c);
+                code
+            }
+        };
+        match w {
+            None => {
+                w = Some((c_code, Some(c)));
+            }
+            Some((w_code, w_single)) => {
+                if let Some(&next_code) = pair_dict.get(&(w_code, c)) {
+                    w = Some((next_code, None));
+                } else {
+                    if let Some(ch) = w_single {
+                        if to_create.remove(&ch) {
+                            let code = ch as u32;
+                            if code < 256 {
+                                write_bits(num_bits, 0);
+                                write_bits(8, code);
+                            } else {
+                                write_bits(num_bits, 1);
+                                write_bits(16, code);
+                            }
+                            enlarge_in -= 1;
+                            if enlarge_in == 0 {
+                                enlarge_in = 1 << num_bits;
+                                num_bits += 1;
+                            }
+                        } else {
+                            write_bits(num_bits, w_code);
+                        }
+                    } else {
+                        write_bits(num_bits, w_code);
+                    }
+                    enlarge_in -= 1;
+                    if enlarge_in == 0 {
+                        enlarge_in = 1 << num_bits;
+                        num_bits += 1;
+                    }
+                    pair_dict.insert((w_code, c), dict_size);
+                    dict_size += 1;
+                    w = Some((c_code, Some(c)));
+                }
+            }
         }
-        let mut wc = w.clone();
-        wc.push(c);
-        if dict.contains_key(&wc) {
-            w = wc;
-        } else {
-            if to_create.remove(&w) {
-                let code = w[0] as u32;
+    }
+
+    if let Some((w_code, w_single)) = w {
+        if let Some(ch) = w_single {
+            if to_create.remove(&ch) {
+                let code = ch as u32;
                 if code < 256 {
                     write_bits(num_bits, 0);
                     write_bits(8, code);
@@ -84,37 +132,11 @@ where
                     enlarge_in = 1 << num_bits;
                     num_bits += 1;
                 }
-            } else if let Some(&code) = dict.get(&w) {
-                write_bits(num_bits, code);
-            }
-            enlarge_in -= 1;
-            if enlarge_in == 0 {
-                enlarge_in = 1 << num_bits;
-                num_bits += 1;
-            }
-            dict.insert(wc, dict_size);
-            dict_size += 1;
-            w = vec![c];
-        }
-    }
-
-    if !w.is_empty() {
-        if to_create.remove(&w) {
-            let code = w[0] as u32;
-            if code < 256 {
-                write_bits(num_bits, 0);
-                write_bits(8, code);
             } else {
-                write_bits(num_bits, 1);
-                write_bits(16, code);
+                write_bits(num_bits, w_code);
             }
-            enlarge_in -= 1;
-            if enlarge_in == 0 {
-                enlarge_in = 1 << num_bits;
-                num_bits += 1;
-            }
-        } else if let Some(&code) = dict.get(&w) {
-            write_bits(num_bits, code);
+        } else {
+            write_bits(num_bits, w_code);
         }
         enlarge_in -= 1;
         if enlarge_in == 0 {
@@ -273,10 +295,18 @@ mod tests {
 
     #[test]
     fn roundtrip_utf8_and_cjk() {
-        let sample =
-            r#"{"party":{"_gold":999999,"_name":"梅露缇丝的冒险"},"switches":[null,true]}"#;
-        let b64 = compress_to_base64(sample);
-        let decoded = decompress_from_base64(&b64).expect("should decompress");
-        assert_eq!(decoded, sample);
+        let samples = [
+            "",
+            "a",
+            "aaaaaaa",
+            "abababababababab",
+            r#"{"party":{"_gold":999999,"_name":"梅露缇丝的冒险"},"switches":[null,true]}"#,
+            "日本語と中文とEnglish and emoji 🎮🔥✨ repeated 🎮🔥✨",
+        ];
+        for sample in samples {
+            let b64 = compress_to_base64(sample);
+            let decoded = decompress_from_base64(&b64).expect("should decompress");
+            assert_eq!(decoded, sample);
+        }
     }
 }

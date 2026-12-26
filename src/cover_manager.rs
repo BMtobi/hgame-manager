@@ -1,16 +1,18 @@
 //! Cover Cache Manager, Clipboard Image/URL Grabber & Online Cover Downloader.
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
 use regex::Regex;
 
-use crate::backup::{app_root, sanitize_name};
+use crate::backup::{app_root, atomic_write, sanitize_name};
 use crate::error::{CheatError, CheatResult};
-use crate::metadata::{build_http_agent, fetch_preview_image_url_by_code};
+use crate::metadata::{call_with_retry_agent, fetch_preview_image_url_by_code_opts};
 
 pub const COVER_W: u32 = 320;
 pub const COVER_H: u32 = 200;
@@ -37,6 +39,211 @@ pub fn find_existing_cover_path(game_name: &str) -> Option<PathBuf> {
         return Some(jpg);
     }
     None
+}
+
+/// Build an in-memory map of sanitized lowercase cover stems -> paths via a single `read_dir`.
+/// Prefers `.webp` over `.jpg` if both exist for the same stem.
+pub fn build_cover_index() -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    let Ok(rd) = fs::read_dir(covers_dir()) else {
+        return index;
+    };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        let p = ent.path();
+        let is_file = ft.is_file() || (ft.is_symlink() && p.is_file());
+        if !is_file {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let is_webp = ext.eq_ignore_ascii_case("webp");
+        let is_jpg = !is_webp && ext.eq_ignore_ascii_case("jpg");
+        if !is_webp && !is_jpg {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.to_ascii_lowercase();
+        if is_webp {
+            index.insert(key, p);
+        } else {
+            index.entry(key).or_insert(p);
+        }
+    }
+    index
+}
+
+pub fn lookup_cover_in_index(index: &HashMap<String, PathBuf>, game_name: &str) -> Option<PathBuf> {
+    let key = sanitize_name(game_name).to_ascii_lowercase();
+    index.get(&key).cloned()
+}
+
+#[allow(dead_code)]
+pub fn find_local_cover_file(game_name: &str) -> Option<PathBuf> {
+    find_existing_cover_path(game_name)
+}
+
+fn lookup_cover_key_variants(index: &HashMap<String, PathBuf>, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hit) = lookup_cover_in_index(index, trimmed) {
+        return Some(hit);
+    }
+    if let Some(stem) = Path::new(trimmed).file_stem().and_then(|s| s.to_str()) {
+        if stem != trimmed {
+            if let Some(hit) = lookup_cover_in_index(index, stem) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_cover_path_in_dir(
+    index: &HashMap<String, PathBuf>,
+    base_covers_dir: &Path,
+    meta_key: &str,
+    custom_cover: &str,
+    folder_name: Option<&str>,
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+) -> Option<PathBuf> {
+    let custom = custom_cover.trim();
+    if !custom.is_empty() {
+        let direct = Path::new(custom);
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+        let in_dir = base_covers_dir.join(custom);
+        if in_dir.is_file() {
+            return Some(in_dir);
+        }
+        if let Some(hit) = lookup_cover_key_variants(index, custom) {
+            return Some(hit);
+        }
+    }
+
+    if let Some(fname) = folder_name {
+        if let Some(hit) = lookup_cover_key_variants(index, fname) {
+            return Some(hit);
+        }
+    }
+
+    if let Some(hit) = lookup_cover_key_variants(index, meta_key) {
+        return Some(hit);
+    }
+
+    for id in [rj.trim(), ra.trim(), steam_id.trim()] {
+        if !id.is_empty() {
+            if let Some(hit) = lookup_cover_key_variants(index, id) {
+                return Some(hit);
+            }
+        }
+    }
+    if !steam_id.trim().is_empty() {
+        let prefixed = format!("steam_{}", steam_id.trim());
+        if let Some(hit) = lookup_cover_key_variants(index, &prefixed) {
+            return Some(hit);
+        }
+    }
+
+    None
+}
+
+pub fn lookup_cover_for_unified(
+    index: &HashMap<String, PathBuf>,
+    meta_key: &str,
+    custom_cover: &str,
+    folder_name: Option<&str>,
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+) -> Option<PathBuf> {
+    resolve_cover_path_in_dir(
+        index,
+        &covers_dir(),
+        meta_key,
+        custom_cover,
+        folder_name,
+        rj,
+        ra,
+        steam_id,
+    )
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_cover_path_for_entry(
+    index: &HashMap<String, PathBuf>,
+    meta_key: &str,
+    custom_cover: &str,
+    folder_name: Option<&str>,
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+) -> Option<PathBuf> {
+    lookup_cover_for_unified(index, meta_key, custom_cover, folder_name, rj, ra, steam_id)
+}
+
+fn contains_code_token(stem_low: &str, code_low: &str) -> bool {
+    if code_low.is_empty() {
+        return false;
+    }
+    let bytes = stem_low.as_bytes();
+    let code_bytes = code_low.as_bytes();
+    if bytes.len() < code_bytes.len() {
+        return false;
+    }
+    for (idx, _) in stem_low.match_indices(code_low) {
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + code_bytes.len();
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find cover stems in `index` that match a game's IDs (`rj`/`ra`/`steam_id`),
+/// useful as offline cross-reference hints in local tag acquisition.
+#[allow(dead_code)]
+pub fn list_local_cover_hints(
+    index: &HashMap<String, PathBuf>,
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    let rj_low = rj.trim().to_ascii_lowercase();
+    let ra_low = ra.trim().to_ascii_lowercase();
+    let steam_low = steam_id.trim().to_ascii_lowercase();
+    if rj_low.is_empty() && ra_low.is_empty() && steam_low.is_empty() {
+        return hints;
+    }
+    for (stem_low, path) in index {
+        let matched = contains_code_token(stem_low, &rj_low)
+            || contains_code_token(stem_low, &ra_low)
+            || (!steam_low.is_empty()
+                && (stem_low == &steam_low || stem_low == &format!("steam_{steam_low}")));
+        if matched {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                hints.push(stem.to_string());
+            }
+        }
+    }
+    hints.sort();
+    hints.dedup();
+    hints
 }
 
 /// Resize/crop image nicely to 320x200 16:10 cover card and save as WebP.
@@ -79,8 +286,8 @@ pub fn save_standardized_cover(img: &DynamicImage, dst_path: &Path) -> CheatResu
     };
 
     let rgb = final_img.to_rgb8();
-    let mut out_file = fs::File::create(dst_path)?;
-    let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out_file);
+    let mut encoded = Vec::new();
+    let enc = image::codecs::webp::WebPEncoder::new_lossless(Cursor::new(&mut encoded));
     enc.encode(
         rgb.as_raw(),
         rgb.width(),
@@ -88,6 +295,7 @@ pub fn save_standardized_cover(img: &DynamicImage, dst_path: &Path) -> CheatResu
         image::ExtendedColorType::Rgb8,
     )
     .map_err(|e| CheatError::Other(format!("WebP 編碼失敗: {e}")))?;
+    atomic_write(dst_path, &encoded)?;
 
     // Clean up any legacy .jpg cover for the same game
     let legacy_jpg = dst_path.with_extension("jpg");
@@ -110,18 +318,50 @@ pub fn set_custom_cover_from_image(game_name: &str, img: &DynamicImage) -> Cheat
     save_standardized_cover(img, &dst)
 }
 
-fn download_bytes(url: &str, referer: &str) -> CheatResult<(String, Vec<u8>)> {
-    let agent = build_http_agent(12)?;
-    let resp = agent
-        .get(url)
-        .set(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
-        .set("Referer", referer)
-        .set("Cookie", "adultchecked=1; locale=zh-tw")
-        .call()
-        .map_err(|e| CheatError::Network(format!("下載失敗 ({url}): {e}")))?;
+fn host_key_for_url(url: &str) -> &'static str {
+    let without_scheme = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url.trim());
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host == "072project.com" || host.ends_with(".072project.com") {
+        "072project"
+    } else if host.contains("steam") || host.contains("akamai") {
+        "steam"
+    } else if host.contains("dlsite") {
+        "dlsite"
+    } else {
+        "external"
+    }
+}
+
+fn download_bytes_opts(
+    url: &str,
+    referer: &str,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<(String, Vec<u8>)> {
+    let host_key = host_key_for_url(url);
+    let resp = call_with_retry_agent(host_key, cancel, |agent| {
+        let mut req = agent
+            .get(url)
+            .set(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .set("Referer", referer);
+        if host_key == "dlsite" {
+            req = req.set("Cookie", "adultchecked=1; locale=zh-tw");
+        }
+        req
+    })
+    .map_err(|e| CheatError::Network(format!("下載失敗 ({url}): {e}")))?;
 
     let ctype = resp
         .header("Content-Type")
@@ -134,24 +374,43 @@ fn download_bytes(url: &str, referer: &str) -> CheatResult<(String, Vec<u8>)> {
     Ok((ctype, buf))
 }
 
-pub fn download_image(url: &str) -> CheatResult<DynamicImage> {
-    let referer = if url.contains("072project.com") {
+fn download_image_opts(url: &str, cancel: Option<&AtomicBool>) -> CheatResult<DynamicImage> {
+    let url_low = url.to_ascii_lowercase();
+    let referer = if url_low.contains("072project.com") {
         "https://072project.com/"
-    } else {
+    } else if url_low.contains("dlsite") {
         "https://www.dlsite.com/"
+    } else if url_low.contains("steam") {
+        "https://store.steampowered.com/"
+    } else {
+        url
     };
-    let (_, raw) = download_bytes(url, referer)?;
+    let (_, raw) = download_bytes_opts(url, referer, cancel)?;
     image::load_from_memory(&raw)
         .map_err(|e| CheatError::Other(format!("解析圖片失敗 ({url}): {e}")))
 }
 
+pub fn fetch_cover_image_by_code_opts(
+    code: &str,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<DynamicImage> {
+    let img_url = fetch_preview_image_url_by_code_opts(code, cancel)?;
+    download_image_opts(&img_url, cancel)
+}
+
 pub fn fetch_cover_image_by_code(code: &str) -> CheatResult<DynamicImage> {
-    let img_url = fetch_preview_image_url_by_code(code)?;
-    download_image(&img_url)
+    fetch_cover_image_by_code_opts(code, None)
+}
+
+pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
+    fetch_cover_image_from_url_opts(url, None)
 }
 
 /// Download cover image from direct image URL, DLsite work page, Steam store page, or og:image page.
-pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
+pub fn fetch_cover_image_from_url_opts(
+    url: &str,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<DynamicImage> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(CheatError::Other(
@@ -159,15 +418,25 @@ pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
         ));
     }
 
-    // 1. Steam store page URL -> direct header.jpg
+    // 1. Steam store page URL -> appdetails header_image (supports hashed modern CDN paths), then legacy header.jpg fallback
     if let Ok(re_steam) = Regex::new(r"(?i)store\.steampowered\.com/app/(\d+)") {
         if let Some(cap) = re_steam.captures(url) {
             let appid = &cap[1];
-            let steam_img = format!(
-                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"
-            );
-            if let Ok(im) = download_image(&steam_img) {
+            if let Ok(im) = fetch_cover_image_by_code_opts(appid, cancel) {
                 return Ok(im);
+            }
+            for legacy_url in [
+                format!(
+                    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"
+                ),
+                format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg"),
+            ] {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(CheatError::Other("已取消".to_string()));
+                }
+                if let Ok(im) = download_image_opts(&legacy_url, cancel) {
+                    return Ok(im);
+                }
             }
         }
     }
@@ -175,14 +444,14 @@ pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
     // 1.5. 072Project product page URL -> API main_img
     if let Ok(re_072) = Regex::new(r"(?i)072project\.com/.*/shop/(RA\d+)") {
         if let Some(cap) = re_072.captures(url) {
-            if let Ok(im) = fetch_cover_image_by_code(&cap[1]) {
+            if let Ok(im) = fetch_cover_image_by_code_opts(&cap[1], cancel) {
                 return Ok(im);
             }
         }
     }
 
     // 2. Direct download
-    let (ctype, raw) = download_bytes(url, url)?;
+    let (ctype, raw) = download_bytes_opts(url, url, cancel)?;
     let looks_like_image = ctype.contains("image/")
         || raw.starts_with(b"\x89PNG")
         || raw.starts_with(b"\xff\xd8\xff")
@@ -206,7 +475,7 @@ pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
             } else {
                 u.to_string()
             };
-            if let Ok(im) = download_image(&full_u) {
+            if let Ok(im) = download_image_opts(&full_u, cancel) {
                 return Ok(im);
             }
         }
@@ -222,7 +491,7 @@ pub fn fetch_cover_image_from_url(url: &str) -> CheatResult<DynamicImage> {
                 if og_url.starts_with("//") {
                     og_url = format!("https:{og_url}");
                 }
-                if let Ok(im) = download_image(&og_url) {
+                if let Ok(im) = download_image_opts(&og_url, cancel) {
                     return Ok(im);
                 }
             }
@@ -266,4 +535,104 @@ pub fn grab_image_from_clipboard() -> CheatResult<(DynamicImage, String)> {
     Err(CheatError::Other(
         "剪貼簿中沒有圖片、圖片網址或圖片檔案路徑。\n提示：在瀏覽器右鍵「複製圖片」或 Win+Shift+S 截圖後再貼上。".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_cover_lookup_precedence_and_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("hgame_cover_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let custom_p = dir.join("my_custom.webp");
+        let folder_p = dir.join("folder_a.webp");
+        let meta_p = dir.join("dlsite_rj01000001.webp");
+        let rj_p = dir.join("rj01000001.webp");
+        let ra_p = dir.join("ra25000001.webp");
+        let steam_p = dir.join("steam_3711590.webp");
+        for p in [&custom_p, &folder_p, &meta_p, &rj_p, &ra_p, &steam_p] {
+            fs::write(p, b"webp").unwrap();
+        }
+
+        let mut idx = HashMap::new();
+        idx.insert("folder_a".to_string(), folder_p.clone());
+        idx.insert("dlsite_rj01000001".to_string(), meta_p.clone());
+        idx.insert("rj01000001".to_string(), rj_p.clone());
+        idx.insert("ra25000001".to_string(), ra_p.clone());
+        idx.insert("steam_3711590".to_string(), steam_p.clone());
+
+        // 1. custom_cover wins over folder_name / meta_key / IDs
+        assert_eq!(
+            resolve_cover_path_in_dir(
+                &idx,
+                &dir,
+                "dlsite:RJ01000001",
+                "my_custom.webp",
+                Some("folder_a"),
+                "RJ01000001",
+                "RA25000001",
+                "3711590",
+            ),
+            Some(custom_p)
+        );
+        // 2. folder_name wins over meta_key
+        assert_eq!(
+            resolve_cover_path_in_dir(
+                &idx,
+                &dir,
+                "dlsite:RJ01000001",
+                "",
+                Some("folder_a"),
+                "RJ01000001",
+                "RA25000001",
+                "3711590",
+            ),
+            Some(folder_p)
+        );
+        // 3. meta_key wins over raw IDs
+        assert_eq!(
+            resolve_cover_path_in_dir(
+                &idx,
+                &dir,
+                "dlsite:RJ01000001",
+                "",
+                None,
+                "RJ01000001",
+                "RA25000001",
+                "3711590",
+            ),
+            Some(meta_p)
+        );
+        // 4. RJ -> RA -> steam_<id>
+        assert_eq!(
+            resolve_cover_path_in_dir(
+                &idx,
+                &dir,
+                "other",
+                "",
+                None,
+                "RJ01000001",
+                "RA25000001",
+                "3711590"
+            ),
+            Some(rj_p)
+        );
+        assert_eq!(
+            resolve_cover_path_in_dir(&idx, &dir, "other", "", None, "", "RA25000001", "3711590"),
+            Some(ra_p)
+        );
+        assert_eq!(
+            resolve_cover_path_in_dir(&idx, &dir, "other", "", None, "", "", "3711590"),
+            Some(steam_p)
+        );
+
+        let hints = list_local_cover_hints(&idx, "RJ01000001", "", "3711590");
+        assert!(hints.iter().any(|h| h == "rj01000001"));
+        assert!(hints.iter().any(|h| h == "steam_3711590"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

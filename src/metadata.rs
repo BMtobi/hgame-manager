@@ -1,10 +1,12 @@
 //! Game Display Name & RJ Code Metadata Manager (game_metadata.json).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ use crate::error::{CheatError, CheatResult};
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-pub fn build_http_agent(timeout_secs: u64) -> CheatResult<ureq::Agent> {
+fn build_http_agent(timeout_secs: u64) -> CheatResult<ureq::Agent> {
     let tls = native_tls::TlsConnector::new()
         .map_err(|e| CheatError::Network(format!("初始化 TLS 失敗: {e}")))?;
     Ok(ureq::AgentBuilder::new()
@@ -40,7 +42,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GameMeta {
     #[serde(default)]
     pub display_name: String,
@@ -60,6 +62,17 @@ pub struct GameMeta {
     pub last_played_ts: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_date: String,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub install_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_cover: String,
 }
 
 pub type MetadataMap = BTreeMap<String, GameMeta>;
@@ -68,28 +81,53 @@ pub fn meta_file_path() -> PathBuf {
     app_root().join("game_metadata.json")
 }
 
-pub fn load_metadata() -> MetadataMap {
-    let p = meta_file_path();
-    match fs::read_to_string(&p) {
+pub fn load_metadata_checked_from(p: &Path) -> (MetadataMap, Option<String>) {
+    match fs::read_to_string(p) {
         Ok(txt) => match serde_json::from_str::<MetadataMap>(&txt) {
-            Ok(map) => map,
-            Err(_) => {
-                backup_corrupt_file(&p);
-                BTreeMap::new()
+            Ok(map) => (map, None),
+            Err(e) => {
+                backup_corrupt_file(p);
+                (
+                    BTreeMap::new(),
+                    Some(format!(
+                        "⚠ game_metadata.json 解析失敗（已備份為 .corrupt.bak）：{e}"
+                    )),
+                )
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(_) => {
-            backup_corrupt_file(&p);
-            BTreeMap::new()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), None),
+        Err(e) => (
+            BTreeMap::new(),
+            Some(format!(
+                "⚠ 讀取 game_metadata.json 失敗（已鎖定保護避免覆寫）：{e}"
+            )),
+        ),
     }
 }
 
-pub fn save_metadata(meta: &MetadataMap) -> CheatResult<()> {
-    let p = meta_file_path();
+pub fn load_metadata_checked() -> (MetadataMap, Option<String>) {
+    load_metadata_checked_from(&meta_file_path())
+}
+
+pub fn load_metadata() -> MetadataMap {
+    load_metadata_checked().0
+}
+
+pub fn save_metadata_to(meta: &MetadataMap, p: &Path) -> CheatResult<()> {
     let txt = serde_json::to_string_pretty(meta)?;
-    atomic_write(&p, txt.as_bytes())
+    atomic_write(p, txt.as_bytes())
+}
+
+pub fn save_metadata(meta: &MetadataMap) -> CheatResult<()> {
+    save_metadata_to(meta, &meta_file_path())
+}
+
+pub fn save_metadata_bytes_to(bytes: &[u8], p: &Path) -> CheatResult<()> {
+    atomic_write(p, bytes)
+}
+
+pub fn save_metadata_bytes(bytes: &[u8]) -> CheatResult<()> {
+    save_metadata_bytes_to(bytes, &meta_file_path())
 }
 
 pub fn default_clean_name(folder_name: &str) -> String {
@@ -224,15 +262,42 @@ pub fn normalize_steam_id(raw: &str) -> String {
 
 /// Extract a clean DLsite (`RJ`/`VJ`/`BJ`/`RE`), 072Project (`RA`), or Steam AppID from raw text or a store URL.
 pub fn extract_any_store_code(raw: &str) -> String {
-    let rj = normalize_rj_code(raw);
+    let trimmed = raw.trim();
+    if re_steam_url().is_match(trimmed) {
+        let steam = normalize_steam_id(trimmed);
+        if !steam.is_empty() {
+            return steam;
+        }
+    }
+    let rj = normalize_rj_code(trimmed);
     if !rj.is_empty() {
         return rj;
     }
-    let ra = normalize_ra_code(raw);
+    let ra = normalize_ra_code(trimmed);
     if !ra.is_empty() {
         return ra;
     }
-    normalize_steam_id(raw)
+    normalize_steam_id(trimmed)
+}
+
+/// Automatically populate missing `rj` and `ra` codes from a folder name without overwriting existing values.
+pub fn auto_extract_codes_from_folder_name(folder_name: &str, entry: &mut GameMeta) -> bool {
+    let mut changed = false;
+    if entry.rj.trim().is_empty() {
+        let rj = normalize_rj_code(folder_name);
+        if !rj.is_empty() {
+            entry.rj = rj;
+            changed = true;
+        }
+    }
+    if entry.ra.trim().is_empty() {
+        let ra = normalize_ra_code(folder_name);
+        if !ra.is_empty() {
+            entry.ra = ra;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn get_game_steam_id(folder_name: &str, meta_cache: &MetadataMap) -> String {
@@ -413,7 +478,9 @@ pub fn get_game_release_date(folder_name: &str, meta_cache: &MetadataMap) -> Str
 
 /// Fetch release date (`YYYY-MM-DD`) from DLsite (`RJ`/`VJ`/`BJ`/`RE`), 072Project (`RA`), or Steam (AppID).
 pub fn fetch_release_date_by_code(code: &str) -> Option<String> {
-    fetch_bundle_by_single_code(code).ok()?.release_date
+    fetch_bundle_by_single_code_opts(code, false, None)
+        .ok()?
+        .release_date
 }
 
 /// Fetch release date with platform priority: **DLsite (`RJ`/`VJ`/`BJ`/`RE`) > 072Project (`RA`) > Steam (`AppID`)**.
@@ -444,6 +511,7 @@ pub fn fetch_release_date_with_source(
     None
 }
 
+#[allow(dead_code)]
 pub fn fetch_release_date_for_game(rj: &str, ra: &str, steam_id: &str) -> Option<String> {
     fetch_release_date_with_source(rj, ra, steam_id).map(|(d, _)| d)
 }
@@ -455,9 +523,122 @@ pub struct StoreBundle {
     pub cover_url: Option<String>,
     pub release_date: Option<String>,
     pub primary_source: &'static str,
+    pub title_from_chinese_store: bool,
 }
 
-fn fetch_dlsite_bundle(agent: &ureq::Agent, rj_up: &str) -> Option<StoreBundle> {
+#[derive(Debug)]
+pub(crate) enum HttpCallErr {
+    RateLimited,
+    Cancelled,
+    ClientStatus(u16),
+    Transport(String),
+}
+
+impl fmt::Display for HttpCallErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RateLimited => write!(f, "請求過於頻繁 (HTTP 429)"),
+            Self::Cancelled => write!(f, "已取消"),
+            Self::ClientStatus(c) => write!(f, "HTTP 狀態 {c}"),
+            Self::Transport(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+fn host_cooldowns() -> &'static Mutex<HashMap<&'static str, Instant>> {
+    static COOLDOWNS: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+    COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sleep_cancelable(dur: Duration, cancel: Option<&AtomicBool>) -> bool {
+    let mut rem = dur;
+    while !rem.is_zero() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return false;
+        }
+        let step = rem.min(Duration::from_millis(100));
+        std::thread::sleep(step);
+        rem = rem.saturating_sub(step);
+    }
+    !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn wait_host_cooldown(host: &'static str, cancel: Option<&AtomicBool>) -> bool {
+    let until_opt = host_cooldowns()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(host).copied());
+    if let Some(until) = until_opt {
+        let now = Instant::now();
+        if until > now {
+            return sleep_cancelable(until - now, cancel);
+        }
+    }
+    !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn set_host_cooldown(host: &'static str, secs: u64) {
+    let until = Instant::now() + Duration::from_secs(secs.clamp(1, 15));
+    if let Ok(mut g) = host_cooldowns().lock() {
+        let cur = g.entry(host).or_insert(until);
+        if until > *cur {
+            *cur = until;
+        }
+    }
+}
+
+pub(crate) fn call_with_retry_agent<F>(
+    host: &'static str,
+    cancel: Option<&AtomicBool>,
+    mut build_req: F,
+) -> Result<ureq::Response, HttpCallErr>
+where
+    F: FnMut(&ureq::Agent) -> ureq::Request,
+{
+    let agent = shared_http_agent().map_err(|e| HttpCallErr::Transport(e.to_string()))?;
+    for attempt in 0..2 {
+        if !wait_host_cooldown(host, cancel) {
+            return Err(HttpCallErr::Cancelled);
+        }
+        match build_req(agent).call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(429, resp)) => {
+                let retry_secs = resp
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 15);
+                set_host_cooldown(host, retry_secs);
+                if attempt == 0 && retry_secs <= 4 && wait_host_cooldown(host, cancel) {
+                    continue;
+                }
+                return Err(HttpCallErr::RateLimited);
+            }
+            Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) => {
+                return Err(HttpCallErr::ClientStatus(code));
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                if attempt == 0 && sleep_cancelable(Duration::from_millis(350), cancel) {
+                    continue;
+                }
+                return Err(HttpCallErr::Transport(format!("HTTP {code}")));
+            }
+            Err(e) => {
+                if attempt == 0 && sleep_cancelable(Duration::from_millis(350), cancel) {
+                    continue;
+                }
+                return Err(HttpCallErr::Transport(e.to_string()));
+            }
+        }
+    }
+    Err(HttpCallErr::Transport("重試後仍失敗".to_string()))
+}
+
+fn fetch_dlsite_bundle(
+    _agent: &ureq::Agent,
+    rj_up: &str,
+    cancel: Option<&AtomicBool>,
+) -> Option<StoreBundle> {
     let sites: &[&str] = if rj_up.starts_with("VJ") {
         &["pro", "maniax", "home"]
     } else if rj_up.starts_with("BJ") {
@@ -466,16 +647,21 @@ fn fetch_dlsite_bundle(agent: &ureq::Agent, rj_up: &str) -> Option<StoreBundle> 
         &["maniax", "pro", "home"]
     };
     for site in sites {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let url =
             format!("https://www.dlsite.com/{site}/api/=/product.json?workno={rj_up}&locale=zh_TW");
-        let Ok(resp) = agent
-            .get(&url)
-            .set("User-Agent", BROWSER_UA)
-            .set("Cookie", "adultchecked=1; locale=zh_TW")
-            .set("Accept-Language", "zh-TW,zh;q=0.9")
-            .call()
-        else {
-            continue;
+        let resp = match call_with_retry_agent("dlsite", cancel, |agent| {
+            agent
+                .get(&url)
+                .set("User-Agent", BROWSER_UA)
+                .set("Cookie", "adultchecked=1; locale=zh_TW")
+                .set("Accept-Language", "zh-TW,zh;q=0.9")
+        }) {
+            Ok(r) => r,
+            Err(HttpCallErr::RateLimited | HttpCallErr::Cancelled) => return None,
+            Err(_) => continue,
         };
         let Ok(text) = resp.into_string() else {
             continue;
@@ -548,24 +734,30 @@ fn fetch_dlsite_bundle(agent: &ureq::Agent, rj_up: &str) -> Option<StoreBundle> 
                 cover_url,
                 release_date,
                 primary_source: "DLsite",
+                title_from_chinese_store: false,
             });
         }
     }
     None
 }
 
-fn fetch_072_bundle(agent: &ureq::Agent, ra_up: &str) -> Option<StoreBundle> {
+fn fetch_072_bundle(
+    _agent: &ureq::Agent,
+    ra_up: &str,
+    cancel: Option<&AtomicBool>,
+) -> Option<StoreBundle> {
     let url = format!("https://api.072project.com/shop/product/{ra_up}");
     let referer = format!("https://072project.com/r18/tw/shop/{ra_up}");
-    let resp = agent
-        .get(&url)
-        .set("User-Agent", BROWSER_UA)
-        .set("Origin", "https://072project.com")
-        .set("Referer", &referer)
-        .set("Accept", "application/json, text/plain, */*")
-        .set("Accept-Language", "zh-TW,zh;q=0.9")
-        .call()
-        .ok()?;
+    let resp = call_with_retry_agent("072project", cancel, |agent| {
+        agent
+            .get(&url)
+            .set("User-Agent", BROWSER_UA)
+            .set("Origin", "https://072project.com")
+            .set("Referer", &referer)
+            .set("Accept", "application/json, text/plain, */*")
+            .set("Accept-Language", "zh-TW,zh;q=0.9")
+    })
+    .ok()?;
     let text = resp.into_string().ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
 
@@ -634,54 +826,94 @@ fn fetch_072_bundle(agent: &ureq::Agent, ra_up: &str) -> Option<StoreBundle> {
     }
 
     if title.is_some() || !tags.is_empty() || cover_url.is_some() || release_date.is_some() {
+        let has_title = title.is_some();
         Some(StoreBundle {
             title,
             tags,
             cover_url,
             release_date,
             primary_source: "072Project",
+            title_from_chinese_store: has_title,
         })
     } else {
         None
     }
 }
 
-fn fetch_steam_bundle(agent: &ureq::Agent, appid: &str) -> Option<StoreBundle> {
+fn normalize_cover_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        Some(t.to_string())
+    } else if t.starts_with("//") {
+        Some(format!("https:{t}"))
+    } else {
+        None
+    }
+}
+
+fn extract_steam_cover_url(data: &Value) -> Option<String> {
+    for key in ["header_image", "capsule_imagev5", "capsule_image"] {
+        if let Some(u) = data
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(normalize_cover_url)
+        {
+            return Some(u);
+        }
+    }
+    data.get("screenshots")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("path_thumbnail").or_else(|| s.get("path_full")))
+        .and_then(Value::as_str)
+        .and_then(normalize_cover_url)
+}
+
+fn fetch_steam_bundle_opts(
+    agent: &ureq::Agent,
+    appid: &str,
+    include_tags: bool,
+    cancel: Option<&AtomicBool>,
+) -> Option<StoreBundle> {
     let mut title = None;
     let mut release_date = None;
+    let mut cover_url = None;
     let mut fallback_genres = Vec::new();
 
-    // Single appdetails request for title, release date, and fallback genres
+    // Single appdetails request for title, release date, cover URL, and fallback genres
     let api_url =
         format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=tchinese");
-    if let Ok(resp) = agent
-        .get(&api_url)
-        .set("User-Agent", BROWSER_UA)
-        .set("Cookie", STEAM_COOKIE)
-        .set("Accept-Language", "zh-TW,zh;q=0.9")
-        .call()
-    {
-        if let Ok(text) = resp.into_string() {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(data) = val.get(appid).and_then(|x| x.get("data")) {
-                    title = data
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    release_date = data
-                        .get("release_date")
-                        .and_then(|r| r.get("date"))
-                        .and_then(Value::as_str)
-                        .map(normalize_release_date)
-                        .filter(|s| !s.is_empty());
-                    if let Some(genres) = data.get("genres").and_then(Value::as_array) {
-                        for g in genres {
-                            if let Some(desc) = g.get("description").and_then(Value::as_str) {
-                                let clean = desc.trim();
-                                if !clean.is_empty() {
-                                    fallback_genres.push(clean.to_string());
+    let mut aborted = false;
+    match call_with_retry_agent("steam", cancel, |ag| {
+        ag.get(&api_url)
+            .set("User-Agent", BROWSER_UA)
+            .set("Cookie", STEAM_COOKIE)
+            .set("Accept-Language", "zh-TW,zh;q=0.9")
+    }) {
+        Ok(resp) => {
+            if let Ok(text) = resp.into_string() {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    if let Some(data) = val.get(appid).and_then(|x| x.get("data")) {
+                        title = data
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        release_date = data
+                            .get("release_date")
+                            .and_then(|r| r.get("date"))
+                            .and_then(Value::as_str)
+                            .map(normalize_release_date)
+                            .filter(|s| !s.is_empty());
+                        cover_url = extract_steam_cover_url(data);
+                        if let Some(genres) = data.get("genres").and_then(Value::as_array) {
+                            for g in genres {
+                                if let Some(desc) = g.get("description").and_then(Value::as_str) {
+                                    let clean = desc.trim();
+                                    if !clean.is_empty() {
+                                        fallback_genres.push(clean.to_string());
+                                    }
                                 }
                             }
                         }
@@ -689,43 +921,59 @@ fn fetch_steam_bundle(agent: &ureq::Agent, appid: &str) -> Option<StoreBundle> {
                 }
             }
         }
+        Err(HttpCallErr::RateLimited | HttpCallErr::Cancelled) => {
+            aborted = true;
+        }
+        Err(_) => {}
     }
 
-    let mut tags = fetch_steam_user_tags(agent, appid);
-    if tags.is_empty() {
-        tags = normalize_tags(fallback_genres);
+    if aborted {
+        return None;
     }
 
-    let cover_url = Some(format!(
-        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"
-    ));
-    if title.is_some() || !tags.is_empty() || release_date.is_some() {
+    let tags = if include_tags && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let t = fetch_steam_user_tags(agent, appid, cancel);
+        if t.is_empty() {
+            normalize_tags(fallback_genres)
+        } else {
+            t
+        }
+    } else {
+        Vec::new()
+    };
+
+    if title.is_some() || !tags.is_empty() || release_date.is_some() || cover_url.is_some() {
+        let has_title = title.is_some();
         Some(StoreBundle {
             title,
             tags,
             cover_url,
             release_date,
             primary_source: "Steam",
+            title_from_chinese_store: has_title,
         })
     } else {
         None
     }
 }
 
-fn fetch_steam_user_tags(agent: &ureq::Agent, appid: &str) -> Vec<String> {
+fn fetch_steam_user_tags(
+    _agent: &ureq::Agent,
+    appid: &str,
+    cancel: Option<&AtomicBool>,
+) -> Vec<String> {
     static RE_APP_TAG: OnceLock<Regex> = OnceLock::new();
     let re = RE_APP_TAG.get_or_init(|| {
         Regex::new(r#"(?s)class="app_tag"[^>]*>([^<]+)</a>"#).expect("valid Steam app_tag regex")
     });
     let page_url = format!("https://store.steampowered.com/app/{appid}/?l=tchinese");
     let mut tags = Vec::new();
-    if let Ok(resp) = agent
-        .get(&page_url)
-        .set("User-Agent", BROWSER_UA)
-        .set("Cookie", STEAM_COOKIE)
-        .set("Accept-Language", "zh-TW,zh;q=0.9")
-        .call()
-    {
+    if let Ok(resp) = call_with_retry_agent("steam", cancel, |ag| {
+        ag.get(&page_url)
+            .set("User-Agent", BROWSER_UA)
+            .set("Cookie", STEAM_COOKIE)
+            .set("Accept-Language", "zh-TW,zh;q=0.9")
+    }) {
         if let Ok(html) = resp.into_string() {
             for cap in re.captures_iter(&html).take(12) {
                 let t = html_unescape_basic(cap[1].trim());
@@ -738,7 +986,11 @@ fn fetch_steam_user_tags(agent: &ureq::Agent, appid: &str) -> Vec<String> {
     normalize_tags(tags)
 }
 
-fn fetch_bundle_by_single_code(code: &str) -> CheatResult<StoreBundle> {
+fn fetch_bundle_by_single_code_opts(
+    code: &str,
+    include_tags: bool,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<StoreBundle> {
     let extracted = extract_any_store_code(code);
     let code_up = if !extracted.is_empty() {
         extracted
@@ -756,19 +1008,19 @@ fn fetch_bundle_by_single_code(code: &str) -> CheatResult<StoreBundle> {
         || code_up.starts_with("BJ")
         || code_up.starts_with("RE")
     {
-        return fetch_dlsite_bundle(agent, &code_up).ok_or_else(|| {
+        return fetch_dlsite_bundle(agent, &code_up, cancel).ok_or_else(|| {
             CheatError::Network(format!(
                 "無法從 DLsite 取得 {code_up} 的資料（請確認編號正確或已開啟日本 VPN）"
             ))
         });
     }
     if code_up.starts_with("RA") {
-        return fetch_072_bundle(agent, &code_up)
+        return fetch_072_bundle(agent, &code_up, cancel)
             .ok_or_else(|| CheatError::Network(format!("072Project 無法取得 {code_up} 的資料")));
     }
     let steam_id = normalize_steam_id(&code_up);
     if !steam_id.is_empty() {
-        return fetch_steam_bundle(agent, &steam_id).ok_or_else(|| {
+        return fetch_steam_bundle_opts(agent, &steam_id, include_tags, cancel).ok_or_else(|| {
             CheatError::Network(format!(
                 "無法從 Steam 取得 AppID {steam_id} 的資料（可能已鎖區或編號不存在）"
             ))
@@ -779,6 +1031,10 @@ fn fetch_bundle_by_single_code(code: &str) -> CheatResult<StoreBundle> {
     )))
 }
 
+fn fetch_bundle_by_single_code(code: &str) -> CheatResult<StoreBundle> {
+    fetch_bundle_by_single_code_opts(code, true, None)
+}
+
 impl StoreBundle {
     fn merge_missing(&mut self, other: StoreBundle) {
         if self.primary_source.is_empty() {
@@ -786,6 +1042,7 @@ impl StoreBundle {
         }
         if self.title.is_none() {
             self.title = other.title;
+            self.title_from_chinese_store = other.title_from_chinese_store;
         }
         if self.tags.is_empty() {
             self.tags = other.tags;
@@ -798,18 +1055,61 @@ impl StoreBundle {
         }
     }
 
-    fn is_complete(&self) -> bool {
+    /// Merges a Chinese-store bundle (072Project / Steam) into `self` for one-click fetch:
+    /// - Tags are NEVER taken from 072Project/Steam (DLsite-only tags rule).
+    /// - Title overrides DLsite's title if `self` does not already have a Chinese-store title.
+    /// - Cover & release date only fill in missing fields (preserving DLsite priority).
+    fn merge_chinese_store_one_click(&mut self, mut other: StoreBundle) {
+        other.tags.clear();
+        let has_useful =
+            other.title.is_some() || other.cover_url.is_some() || other.release_date.is_some();
+        if !has_useful {
+            return;
+        }
+        if self.primary_source.is_empty() {
+            self.primary_source = other.primary_source;
+        }
+        if let Some(cn_title) = other.title.take() {
+            if !self.title_from_chinese_store {
+                self.title = Some(cn_title);
+                self.title_from_chinese_store = true;
+            }
+        }
+        if self.cover_url.is_none() {
+            self.cover_url = other.cover_url;
+        }
+        if self.release_date.is_none() {
+            self.release_date = other.release_date;
+        }
+    }
+
+    fn has_any_field(&self) -> bool {
         self.title.is_some()
-            && !self.tags.is_empty()
-            && self.cover_url.is_some()
-            && self.release_date.is_some()
+            || !self.tags.is_empty()
+            || self.cover_url.is_some()
+            || self.release_date.is_some()
+    }
+
+    fn needs_chinese_store(&self, prefer_cn_title: bool) -> bool {
+        (prefer_cn_title && !self.title_from_chinese_store)
+            || self.title.is_none()
+            || self.cover_url.is_none()
+            || self.release_date.is_none()
     }
 }
 
 /// One-click fetch title, tags, cover URL, and release date.
-/// Priority: **DLsite (`RJ`/`VJ`/`BJ`/`RE`) > 072Project (`RA`) > Steam (`AppID`)**.
-/// Missing fields fall back to secondary platforms without overwriting DLsite data.
-pub fn fetch_all_store_info(rj: &str, ra: &str, steam_id: &str) -> CheatResult<StoreBundle> {
+/// Rules:
+/// - **Tags**: DLsite (`RJ`/`VJ`/`BJ`/`RE`) ONLY (072Project / Steam tags are not fetched).
+/// - **Title**: If `RA` (072Project) or `Steam` AppID is present, prioritize Chinese store title (`072 > Steam > DLsite`).
+/// - **Cover & Release Date**: `DLsite > 072Project > Steam`.
+pub fn fetch_all_store_info_opts(
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+    include_tags: bool,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<StoreBundle> {
     let clean_rj = normalize_rj_code(rj);
     let clean_ra = normalize_ra_code(ra);
     let clean_steam = normalize_steam_id(steam_id);
@@ -821,24 +1121,35 @@ pub fn fetch_all_store_info(rj: &str, ra: &str, steam_id: &str) -> CheatResult<S
 
     let agent = shared_http_agent()?;
     let mut merged = StoreBundle::default();
+    let prefer_cn_title = !clean_ra.is_empty() || !clean_steam.is_empty();
 
-    if !clean_rj.is_empty() {
-        if let Some(b) = fetch_dlsite_bundle(agent, &clean_rj) {
+    if !clean_rj.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if let Some(mut b) = fetch_dlsite_bundle(agent, &clean_rj, cancel) {
+            if !include_tags {
+                b.tags.clear();
+            }
             merged.merge_missing(b);
         }
     }
-    if !merged.is_complete() && !clean_ra.is_empty() {
-        if let Some(b) = fetch_072_bundle(agent, &clean_ra) {
-            merged.merge_missing(b);
+    if merged.needs_chinese_store(prefer_cn_title)
+        && !clean_ra.is_empty()
+        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        if let Some(b) = fetch_072_bundle(agent, &clean_ra, cancel) {
+            merged.merge_chinese_store_one_click(b);
         }
     }
-    if !merged.is_complete() && !clean_steam.is_empty() {
-        if let Some(b) = fetch_steam_bundle(agent, &clean_steam) {
-            merged.merge_missing(b);
+    if merged.needs_chinese_store(prefer_cn_title)
+        && !clean_steam.is_empty()
+        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        // One-click tag fetch is DLsite-only; skip Steam tag scraping HTTP call
+        if let Some(b) = fetch_steam_bundle_opts(agent, &clean_steam, false, cancel) {
+            merged.merge_chinese_store_one_click(b);
         }
     }
 
-    if merged.primary_source.is_empty() {
+    if merged.primary_source.is_empty() || !merged.has_any_field() {
         return Err(CheatError::Network(
             "無法從商店抓回資料（請確認編號正確或網路／VPN 連線正常）".to_string(),
         ));
@@ -957,27 +1268,27 @@ pub fn get_game_store_urls(folder_name: &str, meta_cache: &MetadataMap) -> Vec<(
     urls
 }
 
-pub fn set_game_exe_path(
-    meta: &mut MetadataMap,
-    folder_name: &str,
-    game_folder: &Path,
-    exe_path: &Path,
-) -> CheatResult<()> {
+pub fn set_game_exe_path_in_memory(entry_meta: &mut GameMeta, game_folder: &Path, exe_path: &Path) {
     let stored = match exe_path.strip_prefix(game_folder) {
         Ok(rel) => rel.to_string_lossy().into_owned(),
         Err(_) => exe_path.to_string_lossy().into_owned(),
     };
-    let entry = meta.entry(folder_name.to_string()).or_default();
-    entry.exe_path = stored;
+    entry_meta.exe_path = stored;
+}
+
+pub fn set_game_exe_path(
+    meta: &mut MetadataMap,
+    meta_key: &str,
+    game_folder: &Path,
+    exe_path: &Path,
+) -> CheatResult<()> {
+    let entry = meta.entry(meta_key.to_string()).or_default();
+    set_game_exe_path_in_memory(entry, game_folder, exe_path);
     save_metadata(meta)
 }
 
-pub fn resolve_saved_exe_path(
-    folder_name: &str,
-    game_folder: &Path,
-    meta: &MetadataMap,
-) -> Option<PathBuf> {
-    let raw = meta.get(folder_name)?.exe_path.trim();
+fn resolve_exe_from_entry(entry: &GameMeta, game_folder: &Path) -> Option<PathBuf> {
+    let raw = entry.exe_path.trim();
     if raw.is_empty() {
         return None;
     }
@@ -988,6 +1299,306 @@ pub fn resolve_saved_exe_path(
         game_folder.join(p)
     };
     resolved.exists().then_some(resolved)
+}
+
+pub fn resolve_saved_exe_path(
+    key_or_folder: &str,
+    game_folder: &Path,
+    meta: &MetadataMap,
+) -> Option<PathBuf> {
+    if let Some(entry) = meta.get(key_or_folder) {
+        if let Some(found) = resolve_exe_from_entry(entry, game_folder) {
+            return Some(found);
+        }
+    }
+    let target_norm = normalize_path_key(game_folder);
+    if target_norm.is_empty() {
+        return None;
+    }
+    for entry in meta.values() {
+        let inst = entry.install_path.trim();
+        if inst.is_empty() {
+            continue;
+        }
+        if normalize_path_key(Path::new(inst)) == target_norm {
+            if let Some(found) = resolve_exe_from_entry(entry, game_folder) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn normalize_rating(raw: Option<u8>) -> Option<u8> {
+    match raw {
+        Some(0) | None => None,
+        Some(v) => Some(v.clamp(1, 5)),
+    }
+}
+
+#[allow(dead_code)]
+pub fn normalize_collections(cols: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in cols {
+        let c = raw.trim();
+        if c.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(c))
+        {
+            out.push(c.to_string());
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn collect_all_collections(meta: &MetadataMap) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in meta.values() {
+        for c in &entry.collections {
+            let clean = c.trim();
+            if !clean.is_empty() {
+                *counts.entry(clean.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list
+}
+
+#[allow(dead_code)]
+pub fn get_game_collections(key: &str, meta: &MetadataMap) -> Vec<String> {
+    meta.get(key)
+        .map(|e| e.collections.clone())
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn get_game_notes(key: &str, meta: &MetadataMap) -> String {
+    meta.get(key).map(|e| e.notes.clone()).unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn get_game_rating(key: &str, meta: &MetadataMap) -> Option<u8> {
+    meta.get(key).and_then(|e| normalize_rating(e.rating))
+}
+
+pub fn normalize_path_key(path: &Path) -> String {
+    let raw = path.as_os_str().to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{unc}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+
+    // Lexical resolution of `.` and `..` components while preserving Windows drive/UNC prefix
+    let mut prefix = String::new();
+    let mut rest_str = s.as_str();
+    if let Some(unc_rest) = rest_str.strip_prefix("\\\\") {
+        prefix.push_str("\\\\");
+        rest_str = unc_rest;
+    } else {
+        let bytes = rest_str.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            prefix.push_str(&rest_str[..2]);
+            rest_str = &rest_str[2..];
+            if rest_str.starts_with('\\') {
+                prefix.push('\\');
+                rest_str = &rest_str[1..];
+            }
+        } else if rest_str.starts_with('\\') {
+            prefix.push('\\');
+            rest_str = &rest_str[1..];
+        }
+    }
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest_str.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            _ => stack.push(seg),
+        }
+    }
+
+    let mut out = prefix;
+    for (i, seg) in stack.iter().enumerate() {
+        if i > 0 && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    if out.ends_with('\\') && out.len() > 3 {
+        while out.ends_with('\\') && out.len() > 3 {
+            out.pop();
+        }
+    }
+    out.to_ascii_lowercase()
+}
+
+fn re_bracket_version() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[\(\[【（]\s*v(?:er\.?)?\s*[\d\.a-z_]+\s*[\)\]】）]")
+            .expect("valid bracket version regex")
+    })
+}
+
+fn re_trailing_version() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s_])v\d+(?:\.\d+)*[a-z]*$").expect("valid trailing version regex")
+    })
+}
+
+pub fn normalize_title_key(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut stripped = None;
+        for suf in ["_tc_ch", "_data_ch", "_ch", "_xh"] {
+            if low.ends_with(suf) {
+                stripped = Some(s[..s.len() - suf.len()].trim().to_string());
+                break;
+            }
+        }
+        if let Some(next) = stripped {
+            s = next;
+        } else {
+            break;
+        }
+    }
+    s = re_bracket_version().replace_all(&s, " ").into_owned();
+    s = re_trailing_version().replace_all(&s, "").into_owned();
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn materialize_meta_fields(
+    entry_meta: &mut GameMeta,
+    display_name: &str,
+    rj: &str,
+    ra: &str,
+    steam_id: &str,
+    source: &str,
+    release_date: &str,
+) {
+    if entry_meta.display_name.trim().is_empty() {
+        let dn = display_name.trim();
+        if !dn.is_empty() {
+            entry_meta.display_name = dn.to_string();
+        }
+    }
+    if entry_meta.rj.trim().is_empty() {
+        let norm_rj = normalize_rj_code(rj);
+        if !norm_rj.is_empty() {
+            entry_meta.rj = norm_rj;
+        }
+    }
+    if entry_meta.ra.trim().is_empty() {
+        let norm_ra = normalize_ra_code(ra);
+        if !norm_ra.is_empty() {
+            entry_meta.ra = norm_ra;
+        }
+    }
+    if entry_meta.steam_id.trim().is_empty() {
+        let norm_st = normalize_steam_id(steam_id);
+        if !norm_st.is_empty() {
+            entry_meta.steam_id = norm_st;
+        }
+    }
+    if entry_meta.source.trim().is_empty() {
+        let src = source.trim();
+        if !src.is_empty() && src != "其他" {
+            entry_meta.source = src.to_string();
+        }
+    }
+    if entry_meta.release_date.trim().is_empty() {
+        let rd = normalize_release_date(release_date);
+        if !rd.is_empty() {
+            entry_meta.release_date = rd;
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn resolve_saved_install_path(key: &str, meta: &MetadataMap) -> Option<PathBuf> {
+    let raw = meta.get(key)?.install_path.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    p.is_dir().then_some(p)
+}
+
+#[allow(dead_code)]
+pub fn collect_bound_install_paths(meta: &MetadataMap) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in meta.values() {
+        let raw = entry.install_path.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub fn apply_install_binding_fields(
+    entry_meta: &mut GameMeta,
+    install_folder: &Path,
+    exe_path: Option<&Path>,
+) {
+    entry_meta.install_path = install_folder.to_string_lossy().into_owned();
+    if let Some(exe) = exe_path {
+        set_game_exe_path_in_memory(entry_meta, install_folder, exe);
+    }
+}
+
+pub fn clear_install_binding_fields(entry_meta: &mut GameMeta) {
+    entry_meta.install_path.clear();
+    entry_meta.exe_path.clear();
+}
+
+#[allow(dead_code)]
+pub fn set_game_install_binding(
+    meta: &mut MetadataMap,
+    meta_key: &str,
+    install_folder: &Path,
+    exe_path: Option<&Path>,
+) -> CheatResult<()> {
+    let entry = meta.entry(meta_key.to_string()).or_default();
+    apply_install_binding_fields(entry, install_folder, exe_path);
+    save_metadata(meta)
+}
+
+#[allow(dead_code)]
+pub fn clear_game_install_binding(meta: &mut MetadataMap, meta_key: &str) -> CheatResult<()> {
+    if let Some(entry) = meta.get_mut(meta_key) {
+        clear_install_binding_fields(entry);
+    }
+    save_metadata(meta)
 }
 
 pub fn get_game_tags_slice<'a>(folder_name: &str, meta_cache: &'a MetadataMap) -> &'a [String] {
@@ -1047,22 +1658,34 @@ pub fn collect_all_tags(meta: &MetadataMap) -> Vec<(String, usize)> {
 const STEAM_COOKIE: &str =
     "birthtime=568022401; lastagecheckage=1-0-1988; wants_mature_content=1; Steam_Language=tchinese";
 
-pub fn fetch_steam_title_by_id(steam_id: &str) -> Option<String> {
+pub fn fetch_steam_title_release_by_id(steam_id: &str) -> Option<(Option<String>, Option<String>)> {
     let appid = normalize_steam_id(steam_id);
     if appid.is_empty() {
         return None;
     }
     let agent = shared_http_agent().ok()?;
-    fetch_steam_bundle(agent, &appid)?.title
+    let b = fetch_steam_bundle_opts(agent, &appid, false, None)?;
+    Some((b.title, b.release_date))
 }
 
-pub fn fetch_dlsite_title_by_rj(rj: &str) -> Option<String> {
+pub fn fetch_dlsite_title_release_by_rj(rj: &str) -> Option<(Option<String>, Option<String>)> {
     let rj_up = normalize_rj_code(rj);
     if rj_up.is_empty() {
         return None;
     }
     let agent = shared_http_agent().ok()?;
-    fetch_dlsite_bundle(agent, &rj_up)?.title
+    let b = fetch_dlsite_bundle(agent, &rj_up, None)?;
+    Some((b.title, b.release_date))
+}
+
+#[allow(dead_code)]
+pub fn fetch_steam_title_by_id(steam_id: &str) -> Option<String> {
+    fetch_steam_title_release_by_id(steam_id).and_then(|(t, _)| t)
+}
+
+#[allow(dead_code)]
+pub fn fetch_dlsite_title_by_rj(rj: &str) -> Option<String> {
+    fetch_dlsite_title_release_by_rj(rj).and_then(|(t, _)| t)
 }
 
 fn html_unescape_basic(s: &str) -> String {
@@ -1087,36 +1710,47 @@ fn flatten_json_strings(val: &Value, out: &mut HashMap<String, String>) {
     }
 }
 
-fn get_072_tw_locale() -> HashMap<String, String> {
-    static LOCALE_CACHE: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
-    let lock = LOCALE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
+type LocaleMapCache = OnceLock<Mutex<Option<Arc<HashMap<String, String>>>>>;
+
+fn get_072_tw_locale() -> Arc<HashMap<String, String>> {
+    static LOCALE_CACHE: LocaleMapCache = OnceLock::new();
+    static FETCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let cache_lock = LOCALE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache_lock.lock() {
         if let Some(ref cached) = *guard {
-            return cached.clone();
+            return Arc::clone(cached);
         }
     }
+
+    let _fetch_guard = FETCH_LOCK.get_or_init(|| Mutex::new(())).lock();
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some(ref cached) = *guard {
+            return Arc::clone(cached);
+        }
+    }
+
     let mut map = HashMap::new();
-    if let Ok(agent) = shared_http_agent() {
-        if let Ok(resp) = agent
+    if let Ok(resp) = call_with_retry_agent("072project", None, |agent| {
+        agent
             .get("https://storage.072project.com/locale/tw.json")
             .set("User-Agent", BROWSER_UA)
             .set("Origin", "https://072project.com")
             .set("Referer", "https://072project.com/")
-            .call()
-        {
-            if let Ok(text) = resp.into_string() {
-                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                    flatten_json_strings(&val, &mut map);
-                }
+    }) {
+        if let Ok(text) = resp.into_string() {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                flatten_json_strings(&val, &mut map);
             }
         }
     }
-    if !map.is_empty() {
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(map.clone());
+    let arc_map = Arc::new(map);
+    if !arc_map.is_empty() {
+        if let Ok(mut guard) = cache_lock.lock() {
+            *guard = Some(Arc::clone(&arc_map));
         }
     }
-    map
+    arc_map
 }
 
 /// Fetch official Traditional Chinese tags from DLsite (`RJ...`), 072Project (`RA...`), or Steam (AppID / URL).
@@ -1132,17 +1766,11 @@ pub fn fetch_tags_by_code(code: &str) -> CheatResult<Vec<String>> {
 }
 
 /// Fetch the first preview / main cover image URL from DLsite (`RJ`/`VJ`/`BJ`/`RE`), 072Project (`RA`), or Steam.
-pub fn fetch_preview_image_url_by_code(code: &str) -> CheatResult<String> {
-    let steam_id = normalize_steam_id(code);
-    if !steam_id.is_empty()
-        && normalize_rj_code(code).is_empty()
-        && normalize_ra_code(code).is_empty()
-    {
-        return Ok(format!(
-            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{steam_id}/header.jpg"
-        ));
-    }
-    let bundle = fetch_bundle_by_single_code(code)?;
+pub fn fetch_preview_image_url_by_code_opts(
+    code: &str,
+    cancel: Option<&AtomicBool>,
+) -> CheatResult<String> {
+    let bundle = fetch_bundle_by_single_code_opts(code, false, cancel)?;
     bundle
         .cover_url
         .ok_or_else(|| CheatError::Network(format!("{} 頁面查無預覽圖", bundle.primary_source)))
@@ -1205,5 +1833,251 @@ mod tests {
         assert!(!encoded.contains('&'));
         assert!(!encoded.contains('|'));
         assert_eq!(encoded, "A+%26+B+%7C+calc.exe");
+    }
+
+    #[test]
+    fn auto_extract_codes_only_fills_empty_fields() {
+        let mut meta = GameMeta::default();
+        assert!(auto_extract_codes_from_folder_name(
+            "[RJ399541] Some Game [RA25069898]_ch",
+            &mut meta
+        ));
+        assert_eq!(meta.rj, "RJ399541");
+        assert_eq!(meta.ra, "RA25069898");
+
+        // Must never overwrite already-populated IDs
+        let mut existing = GameMeta {
+            rj: "VJ0123456".to_string(),
+            ra: "RA999999".to_string(),
+            ..Default::default()
+        };
+        assert!(!auto_extract_codes_from_folder_name(
+            "[RJ399541] [RA25069898]",
+            &mut existing
+        ));
+        assert_eq!(existing.rj, "VJ0123456");
+        assert_eq!(existing.ra, "RA999999");
+
+        // Arbitrary numbers in folder names must never guess steam_id
+        let mut num_only = GameMeta::default();
+        assert!(!auto_extract_codes_from_folder_name(
+            "MyGame_2025_v123456",
+            &mut num_only
+        ));
+        assert!(num_only.steam_id.is_empty());
+    }
+
+    #[test]
+    fn one_click_merge_uses_dlsite_tags_only_and_chinese_title_priority() {
+        let mut merged = StoreBundle::default();
+        merged.merge_missing(StoreBundle {
+            title: Some("日本語タイトル".to_string()),
+            tags: vec!["RPG".to_string(), "純愛".to_string()],
+            cover_url: Some("https://dlsite/cover.jpg".to_string()),
+            release_date: Some("2025-01-01".to_string()),
+            primary_source: "DLsite",
+            title_from_chinese_store: false,
+        });
+        assert!(merged.needs_chinese_store(true));
+        merged.merge_chinese_store_one_click(StoreBundle {
+            title: Some("官方中文名稱".to_string()),
+            tags: vec!["072TagShouldBeIgnored".to_string()],
+            cover_url: Some("https://072/cover.jpg".to_string()),
+            release_date: Some("2025-06-01".to_string()),
+            primary_source: "072Project",
+            title_from_chinese_store: true,
+        });
+        assert_eq!(merged.title.as_deref(), Some("官方中文名稱"));
+        assert!(merged.title_from_chinese_store);
+        assert_eq!(merged.tags, vec!["RPG".to_string(), "純愛".to_string()]);
+        assert_eq!(
+            merged.cover_url.as_deref(),
+            Some("https://dlsite/cover.jpg")
+        );
+        assert_eq!(merged.release_date.as_deref(), Some("2025-01-01"));
+        assert!(!merged.needs_chinese_store(true));
+    }
+
+    #[test]
+    fn legacy_metadata_deserializes_and_new_fields_roundtrip() {
+        let legacy_json = r#"{
+          "072 Project_InminAPP_ch": {
+            "display_name": "淫眠App",
+            "rj": "RJ01276936",
+            "ra": "RA25069898",
+            "source": "072",
+            "tags": ["催眠", "NTR"],
+            "release_date": "2024-12-12"
+          },
+          "1room_v1.2.3a_ch": {
+            "display_name": "1room",
+            "rj": "RJ228027",
+            "last_played_ts": 1700000000
+          }
+        }"#;
+        let parsed: MetadataMap = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(parsed.len(), 2);
+        let inmin = &parsed["072 Project_InminAPP_ch"];
+        assert!(inmin.collections.is_empty());
+        assert!(inmin.notes.is_empty());
+        assert_eq!(inmin.rating, None);
+        assert!(inmin.install_path.is_empty());
+        assert!(inmin.custom_cover.is_empty());
+
+        // Roundtrip new fields via atomic temp file
+        let dir = std::env::temp_dir().join(format!("hgame_meta_roundtrip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("game_metadata.json");
+
+        let mut map = MetadataMap::new();
+        map.insert(
+            "steam:3711590".to_string(),
+            GameMeta {
+                display_name: "45號電車".to_string(),
+                steam_id: "3711590".to_string(),
+                source: "Steam".to_string(),
+                collections: normalize_collections(vec![
+                    " 精選 ".to_string(),
+                    "精選".to_string(),
+                    "待補丁".to_string(),
+                ]),
+                notes: "第一行筆記\n第二行筆記".to_string(),
+                rating: normalize_rating(Some(9)),
+                install_path: r"D:\Games\Train45".to_string(),
+                exe_path: "Game.exe".to_string(),
+                custom_cover: "steam_3711590.webp".to_string(),
+                ..Default::default()
+            },
+        );
+        save_metadata_to(&map, &path).expect("save_metadata_to");
+        let (reloaded, err) = load_metadata_checked_from(&path);
+        assert!(err.is_none());
+        let entry = &reloaded["steam:3711590"];
+        assert_eq!(entry.collections, vec!["精選", "待補丁"]);
+        assert_eq!(entry.notes, "第一行筆記\n第二行筆記");
+        assert_eq!(entry.rating, Some(5));
+        assert_eq!(entry.install_path, r"D:\Games\Train45");
+        assert_eq!(entry.custom_cover, "steam_3711590.webp");
+        assert_eq!(normalize_rating(Some(0)), None);
+        assert_eq!(normalize_rating(None), None);
+        assert_eq!(
+            get_game_collections("steam:3711590", &reloaded),
+            vec!["精選", "待補丁"]
+        );
+        assert_eq!(
+            get_game_notes("steam:3711590", &reloaded),
+            "第一行筆記\n第二行筆記"
+        );
+        assert_eq!(get_game_rating("steam:3711590", &reloaded), Some(5));
+        assert_eq!(collect_all_collections(&reloaded).len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_metadata_triggers_backup_and_error() {
+        let dir = std::env::temp_dir().join(format!("hgame_meta_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("game_metadata.json");
+        fs::write(&path, b"{ not valid json").unwrap();
+
+        let (map, err) = load_metadata_checked_from(&path);
+        assert!(map.is_empty());
+        assert!(err.is_some());
+        let has_bak = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_bak);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_path_and_title_and_materialize_and_exe_fallback() {
+        assert_eq!(
+            normalize_path_key(Path::new("C:/Games/MyGame/")),
+            r"c:\games\mygame"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"C:\Games\Foo\..\MyGame\.")),
+            r"c:\games\mygame"
+        );
+        assert_eq!(normalize_path_key(Path::new(r"C:\")), r"c:\");
+
+        assert_eq!(
+            normalize_title_key("1room_v1.2.3a_ch"),
+            normalize_title_key("1room")
+        );
+        assert_eq!(
+            normalize_title_key("Life with tribe (v 1.00)"),
+            normalize_title_key("Life with tribe")
+        );
+
+        let mut meta = GameMeta {
+            display_name: "使用者自訂標題".to_string(),
+            ..Default::default()
+        };
+        materialize_meta_fields(
+            &mut meta,
+            "官方標題",
+            "RJ01673537",
+            "",
+            "3571750",
+            "Steam",
+            "2025-05-01",
+        );
+        assert_eq!(meta.display_name, "使用者自訂標題");
+        assert_eq!(meta.rj, "RJ01673537");
+        assert_eq!(meta.steam_id, "3571750");
+        assert_eq!(meta.source, "Steam");
+        assert_eq!(meta.release_date, "2025-05-01");
+
+        // resolve_saved_exe_path matches both meta_key and install_path
+        let dir = std::env::temp_dir().join(format!("hgame_meta_exe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game_dir = dir.join("BoundFolder");
+        fs::create_dir_all(&game_dir).unwrap();
+        let exe = game_dir.join("Launch.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        let mut map = MetadataMap::new();
+        let entry = map.entry("steam:999999".to_string()).or_default();
+        apply_install_binding_fields(entry, &game_dir, Some(&exe));
+        assert_eq!(
+            resolve_saved_exe_path("steam:999999", &game_dir, &map),
+            Some(exe.clone())
+        );
+        assert_eq!(
+            resolve_saved_exe_path("BoundFolder", &game_dir, &map),
+            Some(exe)
+        );
+        clear_install_binding_fields(map.get_mut("steam:999999").unwrap());
+        assert!(resolve_saved_exe_path("steam:999999", &game_dir, &map).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_steam_cover_prefers_hashed_header_image_and_normalizes_scheme() {
+        let data = serde_json::json!({
+            "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3711590/abc123/header_tchinese.jpg?t=1",
+            "capsule_imagev5": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3711590/capsule.jpg"
+        });
+        assert_eq!(
+            extract_steam_cover_url(&data).as_deref(),
+            Some("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3711590/abc123/header_tchinese.jpg?t=1")
+        );
+        let proto_rel = serde_json::json!({
+            "capsule_image": "//shared.akamai.steamstatic.com/store_item_assets/steam/apps/12345/capsule.jpg"
+        });
+        assert_eq!(
+            extract_steam_cover_url(&proto_rel).as_deref(),
+            Some("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/12345/capsule.jpg")
+        );
+        let empty = serde_json::json!({});
+        assert_eq!(extract_steam_cover_url(&empty), None);
     }
 }

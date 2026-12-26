@@ -23,6 +23,29 @@
     itemCat: "items",
   };
 
+  function escHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function bindSearchInput(id, onVal) {
+    const sInp = document.getElementById(id);
+    if (!sInp) return;
+    sInp.oninput = () => {
+      onVal(sInp.value);
+      renderBody();
+      const el = document.getElementById(id);
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    };
+  }
+
   function getEngine() {
     if (window.$gameParty && window.$dataSystem) {
       return window.Utils && window.Utils.RPGMAKER_NAME === "MZ" ? "RMMZ" : "RMMV";
@@ -310,12 +333,14 @@
       }
     };
     document.getElementById("mt-killall-btn").onclick = () => {
-      if (window.$gameTroop && window.$gameTroop.members) {
+      if (window.$gameTroop && window.$gameTroop.members && window.$gameParty && window.$gameParty.inBattle()) {
         window.$gameTroop.members().forEach((e) => {
           e.addNewState(e.deathStateId());
           e.setHp(0);
         });
         if (window.BattleManager) window.BattleManager.processVictory();
+      } else {
+        showToast("僅可在戰鬥中使用一鍵秒殺");
       }
     };
     document.getElementById("mt-save-btn").onclick = () => {
@@ -435,7 +460,7 @@
         </div>
         <button class="mtool-btn warn" id="mt-all-items">全類別x99</button>
       </div>
-      <input class="mtool-input mtool-search" id="mt-item-search" placeholder="搜尋道具名稱..." value="${state.itemFilter}">
+      <input class="mtool-input mtool-search" id="mt-item-search" placeholder="搜尋道具名稱..." value="${escHtml(state.itemFilter)}">
       <div class="mtool-list">
     `;
 
@@ -447,7 +472,7 @@
       const cur = window.$gameParty ? window.$gameParty.numItems(it) : 0;
       html += `
         <div class="mtool-item">
-          <span>#${i} ${it.name} <b style="color:#58a6ff;">(x${cur})</b></span>
+          <span>#${i} ${escHtml(it.name)} <b style="color:#58a6ff;">(x${cur})</b></span>
           <div>
             <button class="mtool-btn" data-iid="${i}" data-add="10">+10</button>
             <button class="mtool-btn blue" data-iid="${i}" data-add="99">+99</button>
@@ -465,16 +490,7 @@
         renderBody();
       };
     });
-    const sInp = document.getElementById("mt-item-search");
-    sInp.oninput = () => {
-      state.itemFilter = sInp.value;
-      renderBody();
-      const el = document.getElementById("mt-item-search");
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    };
+    bindSearchInput("mt-item-search", (v) => { state.itemFilter = v; });
     document.getElementById("mt-all-items").onclick = () => {
       list.forEach((it) => {
         if (it && it.name && !it.name.startsWith("-")) {
@@ -498,7 +514,7 @@
     const names = (window.$dataSystem && window.$dataSystem.variables) || [];
     const kw = state.varFilter.toLowerCase();
     let html = `
-      <input class="mtool-input mtool-search" id="mt-var-search" placeholder="搜尋變數編號、名稱或當前數值..." value="${state.varFilter}">
+      <input class="mtool-input mtool-search" id="mt-var-search" placeholder="搜尋變數編號、名稱或當前數值..." value="${escHtml(state.varFilter)}">
       <div class="mtool-list">
     `;
     let shown = 0;
@@ -509,9 +525,9 @@
       if (kw && !name.toLowerCase().includes(kw) && !String(i).includes(kw) && !String(val).includes(kw)) continue;
       html += `
         <div class="mtool-item">
-          <span style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${name}">#${i} ${name}</span>
+          <span style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(name)}">#${i} ${escHtml(name)}</span>
           <div>
-            <input class="mtool-input" style="width:75px;" data-vinp="${i}" value="${val}">
+            <input class="mtool-input" style="width:75px;" data-vinp="${i}" value="${escHtml(val)}">
             <button class="mtool-btn" data-vset="${i}">改</button>
           </div>
         </div>
@@ -521,23 +537,15 @@
     html += `</div>`;
     body.innerHTML = html;
 
-    const sInp = document.getElementById("mt-var-search");
-    sInp.oninput = () => {
-      state.varFilter = sInp.value;
-      renderBody();
-      const el = document.getElementById("mt-var-search");
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    };
+    bindSearchInput("mt-var-search", (v) => { state.varFilter = v; });
     body.querySelectorAll("[data-vset]").forEach((btn) => {
       btn.onclick = () => {
         const vid = parseInt(btn.dataset.vset, 10);
         const inp = body.querySelector(`[data-vinp="${vid}"]`);
         if (!inp || !window.$gameVariables) return;
         const raw = inp.value;
-        const num = Number(raw);
+        const trimmed = raw.trim();
+        const num = trimmed === "" ? NaN : Number(trimmed);
         window.$gameVariables.setValue(vid, isNaN(num) ? raw : num);
         renderBody();
       };
@@ -549,7 +557,7 @@
     const kw = state.swFilter.toLowerCase();
     let html = `
       <div class="mtool-row">
-        <input class="mtool-input mtool-search" style="margin-bottom:0;" id="mt-sw-search" placeholder="搜尋開關編號或名稱..." value="${state.swFilter}">
+        <input class="mtool-input mtool-search" style="margin-bottom:0;" id="mt-sw-search" placeholder="搜尋開關編號或名稱..." value="${escHtml(state.swFilter)}">
         <button class="mtool-btn warn" id="mt-sw-all-on" style="white-space:nowrap;">篩選全ON</button>
       </div>
       <div class="mtool-list" style="margin-top:6px;">
@@ -565,7 +573,7 @@
       if (shown < 150) {
         html += `
           <div class="mtool-item">
-            <span style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${name}">#${i} ${name}</span>
+            <span style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(name)}">#${i} ${escHtml(name)}</span>
             <button class="mtool-btn ${val ? "" : "danger"}" data-sw="${i}">${val ? "ON" : "OFF"}</button>
           </div>
         `;
@@ -575,16 +583,7 @@
     html += `</div>`;
     body.innerHTML = html;
 
-    const sInp = document.getElementById("mt-sw-search");
-    sInp.oninput = () => {
-      state.swFilter = sInp.value;
-      renderBody();
-      const el = document.getElementById("mt-sw-search");
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    };
+    bindSearchInput("mt-sw-search", (v) => { state.swFilter = v; });
     document.getElementById("mt-sw-all-on").onclick = () => {
       matchedIds.forEach((id) => window.$gameSwitches.setValue(id, true));
       renderBody();
@@ -610,17 +609,17 @@
       <div class="mtool-row">
         <button class="mtool-btn" id="mt-ty-max">一鍵滿金錢/好感/行動次數/全解鎖</button>
       </div>
-      <input class="mtool-input mtool-search" id="mt-ty-search" placeholder="搜尋 Tyrano 變數 (f.* / sf.*)..." value="${state.varFilter}">
+      <input class="mtool-input mtool-search" id="mt-ty-search" placeholder="搜尋 Tyrano 變數 (f.* / sf.*)..." value="${escHtml(state.varFilter)}">
       <div class="mtool-list">
     `;
-    Object.keys(targetObj).sort().forEach((k) => {
+    Object.keys(targetObj).sort().forEach((k, idx) => {
       if (kw && !k.toLowerCase().includes(kw) && !String(targetObj[k]).includes(kw)) return;
       html += `
         <div class="mtool-item">
-          <span>${state.activeTab === "switches" ? "sf." : "f."}${k}</span>
+          <span>${state.activeTab === "switches" ? "sf." : "f."}${escHtml(k)}</span>
           <div>
-            <input class="mtool-input" style="width:90px;" data-tk="${k}" value="${targetObj[k]}">
-            <button class="mtool-btn" data-tset="${k}">改</button>
+            <input class="mtool-input" style="width:90px;" data-tk="${idx}" value="${escHtml(targetObj[k])}">
+            <button class="mtool-btn" data-tset="${idx}" data-tname="${escHtml(k)}">改</button>
           </div>
         </div>
       `;
@@ -641,17 +640,17 @@
       f.chaosmodeflg = 1;
       renderBody();
     };
-    const sInp = document.getElementById("mt-ty-search");
-    sInp.oninput = () => {
-      state.varFilter = sInp.value;
-      renderBody();
-    };
+    bindSearchInput("mt-ty-search", (v) => { state.varFilter = v; });
     body.querySelectorAll("[data-tset]").forEach((btn) => {
       btn.onclick = () => {
-        const k = btn.dataset.tset;
-        const inp = body.querySelector(`[data-tk="${k}"]`);
-        const num = Number(inp.value);
-        targetObj[k] = isNaN(num) ? inp.value : num;
+        const idx = btn.dataset.tset;
+        const k = btn.dataset.tname;
+        const inp = body.querySelector(`[data-tk="${idx}"]`);
+        if (!inp || k == null) return;
+        const raw = inp.value;
+        const trimmed = raw.trim();
+        const num = trimmed === "" ? NaN : Number(trimmed);
+        targetObj[k] = isNaN(num) ? raw : num;
         renderBody();
       };
     });
@@ -748,14 +747,39 @@
     if (typeof require === "function") {
       const fs = require("fs");
       const path = require("path");
-      const cmdFile = path.join(process.cwd(), ".mtool_live_cmd.json");
-      const stateFile = path.join(process.cwd(), ".mtool_live_state.json");
-      setInterval(() => {
+      let bridgeDir = process.cwd();
+      try {
+        let loc = decodeURIComponent(window.location.pathname || "");
+        if (/^\/[A-Za-z]:/.test(loc)) loc = loc.slice(1);
+        if (loc) {
+          let htmlDir = path.dirname(loc);
+          if (path.basename(htmlDir).toLowerCase() === "www") {
+            htmlDir = path.dirname(htmlDir);
+          }
+          if (fs.existsSync(htmlDir)) bridgeDir = htmlDir;
+        }
+      } catch (_) {}
+
+      const stateFile = path.join(bridgeDir, ".mtool_live_state.json");
+      const stateTmp = stateFile + ".tmp";
+      const writeStateAtomic = (obj) => {
         try {
-          const eng = getEngine();
-          if (eng === "RMMV" || eng === "RMMZ") {
+          fs.writeFileSync(stateTmp, JSON.stringify(obj));
+          try {
+            fs.renameSync(stateTmp, stateFile);
+          } catch (_) {
+            try { fs.unlinkSync(stateFile); } catch (_) {}
+            fs.renameSync(stateTmp, stateFile);
+          }
+        } catch (_) {}
+      };
+
+      setInterval(() => {
+        const eng = getEngine();
+        if (eng === "RMMV" || eng === "RMMZ") {
+          try {
             const leader = window.$gameParty && window.$gameParty.leader ? window.$gameParty.leader() : null;
-            const dump = {
+            writeStateAtomic({
               engine: eng,
               ts: Date.now(),
               gold: window.$gameParty ? window.$gameParty._gold : 0,
@@ -766,15 +790,17 @@
               leaderMhp: leader ? leader.mhp : 0,
               godMode: state.godMode,
               noClip: state.noClip,
+              noEncounter: state.noEncounter,
               speedMult: state.speedMult,
               expMult: state.expMult,
               goldMult: state.goldMult,
               lastCmd: state.lastCmd,
-            };
-            fs.writeFileSync(stateFile, JSON.stringify(dump));
-          } else if (eng === "TYRANO") {
+            });
+          } catch (_) {}
+        } else if (eng === "TYRANO") {
+          try {
             const f = (window.tyrano.plugin.kag.stat && window.tyrano.plugin.kag.stat.f) || {};
-            const dump = {
+            writeStateAtomic({
               engine: "TyranoScript",
               ts: Date.now(),
               gold: f.money || 0,
@@ -782,39 +808,84 @@
               day: f.day || 1,
               act: f.act || 0,
               lastCmd: state.lastCmd,
-            };
-            fs.writeFileSync(stateFile, JSON.stringify(dump));
-          }
-          if (fs.existsSync(cmdFile)) {
-            const cmd = JSON.parse(fs.readFileSync(cmdFile, "utf8"));
-            fs.unlinkSync(cmdFile);
-            let ack = cmd.action;
-            if (cmd.action === "set_gold") {
-              if (eng === "TYRANO") {
-                window.tyrano.plugin.kag.stat.f.money = cmd.value;
-              } else if (window.$gameParty) {
-                window.$gameParty._gold = cmd.value;
+            });
+          } catch (_) {}
+        }
+
+        // Wait until game objects finish booting so early commands are preserved
+        if (eng === "WAITING") return;
+
+        try {
+          const cmdFiles = fs
+            .readdirSync(bridgeDir)
+            .filter((f) => /^\.mtool_live_cmd_\d+_\d+\.json$/.test(f))
+            .sort();
+          for (const fname of cmdFiles) {
+            const cmdPath = path.join(bridgeDir, fname);
+            const procPath = cmdPath + ".proc";
+            try {
+              fs.renameSync(cmdPath, procPath);
+            } catch (_) {
+              continue;
+            }
+            try {
+              const cmd = JSON.parse(fs.readFileSync(procPath, "utf8"));
+              let ack = cmd.action;
+              if (cmd.action === "set_gold") {
+                if (eng === "TYRANO") {
+                  window.tyrano.plugin.kag.stat.f.money = cmd.value;
+                } else if (window.$gameParty) {
+                  window.$gameParty._gold = cmd.value;
+                }
+                ack = "金錢=" + cmd.value;
               }
-              ack = "金錢=" + cmd.value;
+              if (cmd.action === "set_exp_mult") {
+                const v = Number(cmd.value);
+                state.expMult = Number.isFinite(v) ? Math.max(0, v) : 1;
+                ack = "經驗倍率=" + state.expMult + "x";
+              }
+              if (cmd.action === "set_gold_mult") {
+                const v = Number(cmd.value);
+                state.goldMult = Number.isFinite(v) ? Math.max(0, v) : 1;
+                ack = "金錢倍率=" + state.goldMult + "x";
+              }
+              if (cmd.action === "set_speed") {
+                const v = Number(cmd.value);
+                state.speedMult = Number.isFinite(v) ? Math.max(1, Math.min(10, Math.round(v))) : 1;
+                ack = "遊戲倍速=" + state.speedMult + "x";
+              }
+              if (cmd.action === "no_encounter") { state.noEncounter = !!cmd.value; ack = "關閉遇敵=" + (state.noEncounter ? "ON" : "OFF"); }
+              if (cmd.action === "heal_all" && window.$gameParty && window.$gameParty.members) {
+                window.$gameParty.members().forEach((a) => {
+                  if (typeof a.setHp === "function") a.setHp(a.mhp);
+                  if (typeof a.setMp === "function") a.setMp(a.mmp);
+                  if (typeof a.clearStates === "function") a.clearStates();
+                });
+                ack = "全隊滿血滿魔";
+              }
+              if (cmd.action === "set_var" && window.$gameVariables) { window.$gameVariables.setValue(cmd.id, cmd.value); ack = "變數#" + cmd.id + "=" + cmd.value; }
+              if (cmd.action === "set_switch" && window.$gameSwitches) { window.$gameSwitches.setValue(cmd.id, cmd.value); ack = "開關#" + cmd.id + "=" + cmd.value; }
+              if (cmd.action === "god_mode") { state.godMode = !!cmd.value; ack = "無敵=" + (state.godMode ? "ON" : "OFF"); }
+              if (cmd.action === "no_clip") {
+                state.noClip = !!cmd.value;
+                if (window.$gamePlayer) window.$gamePlayer._through = state.noClip;
+                ack = "穿牆=" + (state.noClip ? "ON" : "OFF");
+              }
+              if (cmd.action === "all_items" && window.$gameParty) {
+                const cnt = cmd.value || 99;
+                [window.$dataItems, window.$dataWeapons, window.$dataArmors].forEach((db) => {
+                  if (Array.isArray(db)) {
+                    db.forEach((it) => { if (it && it.name && !it.name.startsWith("-")) window.$gameParty.gainItem(it, cnt); });
+                  }
+                });
+                ack = "全道具/裝備x" + cnt;
+              }
+              state.lastCmd = ack;
+              showToast(ack);
+              if (state.visible) renderBody();
+            } finally {
+              try { fs.unlinkSync(procPath); } catch (_) {}
             }
-            if (cmd.action === "set_exp_mult") { state.expMult = Math.max(0, Number(cmd.value) || 1); ack = "經驗倍率=" + state.expMult + "x"; }
-            if (cmd.action === "set_gold_mult") { state.goldMult = Math.max(0, Number(cmd.value) || 1); ack = "金錢倍率=" + state.goldMult + "x"; }
-            if (cmd.action === "set_var" && window.$gameVariables) { window.$gameVariables.setValue(cmd.id, cmd.value); ack = "變數#" + cmd.id + "=" + cmd.value; }
-            if (cmd.action === "set_switch" && window.$gameSwitches) { window.$gameSwitches.setValue(cmd.id, cmd.value); ack = "開關#" + cmd.id + "=" + cmd.value; }
-            if (cmd.action === "god_mode") { state.godMode = !!cmd.value; ack = "無敵=" + (state.godMode ? "ON" : "OFF"); }
-            if (cmd.action === "no_clip") {
-              state.noClip = !!cmd.value;
-              if (window.$gamePlayer) window.$gamePlayer._through = state.noClip;
-              ack = "穿牆=" + (state.noClip ? "ON" : "OFF");
-            }
-            if (cmd.action === "all_items" && window.$gameParty && window.$dataItems) {
-              const cnt = cmd.value || 99;
-              window.$dataItems.forEach((it) => { if (it && it.name && !it.name.startsWith("-")) window.$gameParty.gainItem(it, cnt); });
-              ack = "全道具x" + cnt;
-            }
-            state.lastCmd = ack;
-            showToast(ack);
-            if (state.visible) renderBody();
           }
         } catch (_) {}
       }, 600);

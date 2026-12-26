@@ -1,10 +1,12 @@
 //! One-click Installer & Uninstaller for MTool-style In-Game Live Cheat Overlay (NW.js & RGSS).
 
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -13,7 +15,7 @@ use serde_json::{json, Value};
 
 use walkdir::WalkDir;
 
-use crate::backup::{app_root, create_save_backup, restore_original_backup};
+use crate::backup::{app_root, atomic_write, create_save_backup, restore_original_backup};
 use crate::error::{CheatError, CheatResult};
 use crate::rb_marshal::{decode_ruby_bytes, MarshalDoc, RubyVal};
 use crate::rgss_archive::read_rgss_archive;
@@ -79,6 +81,14 @@ fn parse_live_state_summary(text: &str) -> String {
         .get("no_clip")
         .or_else(|| val.get("noClip"))
         .and_then(Value::as_bool);
+    let speed_mult = val
+        .get("speed_mult")
+        .or_else(|| val.get("speedMult"))
+        .and_then(Value::as_f64);
+    let no_encounter = val
+        .get("no_encounter")
+        .or_else(|| val.get("noEncounter"))
+        .and_then(Value::as_bool);
 
     let mut parts = Vec::new();
     if let Some(g) = gold {
@@ -90,11 +100,26 @@ fn parse_live_state_summary(text: &str) -> String {
     if let Some(gm) = gold_mult {
         parts.push(format!("金錢倍率: {gm}x"));
     }
+    if let Some(sm) = speed_mult {
+        if (sm - 1.0).abs() > f64::EPSILON {
+            parts.push(format!("倍速: {sm}x"));
+        }
+    }
     if let Some(god) = god_mode {
         parts.push(format!("無敵: {}", if god { "開" } else { "關" }));
     }
     if let Some(nc) = no_clip {
         parts.push(format!("穿牆: {}", if nc { "開" } else { "關" }));
+    }
+    if let Some(ne) = no_encounter {
+        if ne {
+            parts.push("遇敵: 關".to_string());
+        }
+    }
+    if let Some(scene) = val.get("scene").and_then(Value::as_str) {
+        if !scene.is_empty() {
+            parts.push(format!("場景: {scene}"));
+        }
     }
     parts.join(" | ")
 }
@@ -105,6 +130,63 @@ fn overlay_js_src() -> PathBuf {
 
 fn rgss_hook_src() -> PathBuf {
     app_root().join("overlays").join("mtool_rgss_hook.rb")
+}
+
+fn unity_overlay_dll_src() -> PathBuf {
+    app_root().join("overlays").join("MToolUnityOverlay.dll")
+}
+
+/// Returns true only when `overlays/MToolUnityOverlay.dll` is present and ready to deploy.
+pub fn is_unity_overlay_available() -> bool {
+    unity_overlay_dll_src().is_file()
+}
+
+/// Fast Unity Mono root finder (locates directory containing `*_Data/Managed/Assembly-CSharp.dll`).
+pub fn find_unity_mono_root(game_dir: &Path) -> Option<PathBuf> {
+    for entry in WalkDir::new(game_dir)
+        .min_depth(1)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| {
+            let l = e.file_name().to_string_lossy().to_ascii_lowercase();
+            !matches!(
+                l.as_str(),
+                "_orig_backup"
+                    | "monobleedingedge"
+                    | "il2cpp_data"
+                    | "streamingassets"
+                    | "node_modules"
+            )
+        })
+        .flatten()
+    {
+        if entry.file_type().is_dir() {
+            let l = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if l.ends_with("_data")
+                && entry
+                    .path()
+                    .join("Managed")
+                    .join("Assembly-CSharp.dll")
+                    .is_file()
+            {
+                if let Some(root) = entry.path().parent() {
+                    if !root.join("GameAssembly.dll").is_file() {
+                        return Some(root.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Zero-overhead check whether MTool Unity BepInEx plugin is installed in `unity_root`.
+pub fn is_unity_hook_installed_in(unity_root: &Path) -> bool {
+    unity_root
+        .join("BepInEx")
+        .join("plugins")
+        .join("MToolUnityOverlay.dll")
+        .is_file()
 }
 
 pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
@@ -132,7 +214,12 @@ pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
         })
         .flatten()
     {
-        if entry.file_type().is_file() && entry.file_name().to_string_lossy() == "index.html" {
+        if entry.file_type().is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("index.html")
+        {
             return Some(entry.into_path());
         }
     }
@@ -140,9 +227,15 @@ pub fn find_nwjs_index_html(game_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn find_rgss_hook_target(game_dir: &Path) -> Option<(RgssHookKind, PathBuf)> {
-    let patch_rb = game_dir.join("Patch").join("patch1.rb");
-    if patch_rb.exists() {
-        return Some((RgssHookKind::RubyFile, patch_rb));
+    for sub in [
+        game_dir.to_path_buf(),
+        game_dir.join("Game"),
+        game_dir.join("Game 簡体字"),
+    ] {
+        let patch_rb = sub.join("Patch").join("patch1.rb");
+        if patch_rb.exists() {
+            return Some((RgssHookKind::RubyFile, patch_rb));
+        }
     }
     for sub in ["Data", "Game/Data", "Game 簡体字/Data"] {
         let d = game_dir.join(sub);
@@ -168,16 +261,68 @@ pub fn find_rgss_hook_target(game_dir: &Path) -> Option<(RgssHookKind, PathBuf)>
     None
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Fast NW.js hook check scoped to a known game root (checks overlay JS existence before reading HTML).
+pub fn is_nwjs_hook_installed_in(game_root: &Path, is_mz_or_tyrano: bool) -> bool {
+    let html_dir = if is_mz_or_tyrano {
+        game_root.to_path_buf()
+    } else {
+        game_root.join("www")
+    };
+    if !html_dir.join("mtool_nwjs_overlay.js").exists() {
+        return false;
+    }
+    fs::read_to_string(html_dir.join("index.html"))
+        .map(|txt| txt.contains("mtool_nwjs_overlay.js"))
+        .unwrap_or(false)
+}
+
+/// Fast RGSS hook check scoped to a known RGSS game root (avoids NW.js walks & Ruby Marshal AST parsing).
+pub fn is_rgss_hook_installed_in(sub: &Path) -> bool {
+    let patch_rb = sub.join("Patch").join("patch1.rb");
+    if patch_rb.exists() {
+        return fs::read_to_string(&patch_rb)
+            .map(|txt| txt.contains("MTOOL_RGSS_CHEAT_HOOK_START"))
+            .unwrap_or(false);
+    }
+    let data_dir = sub.join("Data");
+    for sname in ["Scripts.rxdata", "Scripts.rvdata", "Scripts.rvdata2"] {
+        let sp = data_dir.join(sname);
+        if sp.exists() {
+            return fs::read(&sp)
+                .map(|raw| contains_subslice(&raw, b"MTool_Cheat_Hook"))
+                .unwrap_or(false);
+        }
+    }
+    for arc_name in ["Game.rgss3a", "Game.rgss2a", "Game.rgssad"] {
+        if sub.join(arc_name).exists() {
+            let ini = sub.join("Game.ini");
+            if let Ok(raw) = fs::read(&ini) {
+                let (decoded, _) = decode_utf8_or_sjis(&raw);
+                return decoded.contains("Scripts_mtool");
+            }
+        }
+    }
+    false
+}
+
 pub fn is_live_hook_installed(game_dir: &Path) -> bool {
+    if let Some(unity_root) = find_unity_mono_root(game_dir) {
+        return is_unity_hook_installed_in(&unity_root);
+    }
+
     if let Some(idx) = find_nwjs_index_html(game_dir) {
-        if let Ok(txt) = fs::read_to_string(&idx) {
-            if txt.contains("mtool_nwjs_overlay.js")
-                && idx
-                    .parent()
-                    .map(|p| p.join("mtool_nwjs_overlay.js").exists())
-                    .unwrap_or(false)
-            {
-                return true;
+        if idx
+            .parent()
+            .is_some_and(|p| p.join("mtool_nwjs_overlay.js").exists())
+        {
+            if let Ok(txt) = fs::read_to_string(&idx) {
+                if txt.contains("mtool_nwjs_overlay.js") {
+                    return true;
+                }
             }
         }
     }
@@ -191,34 +336,15 @@ pub fn is_live_hook_installed(game_dir: &Path) -> bool {
             }
             RgssHookKind::ScriptsMarshal => {
                 if let Ok(raw) = fs::read(&path) {
-                    if let Ok(doc) = MarshalDoc::loads_all(&raw) {
-                        if let Some(&root) = doc.roots.first() {
-                            if let RubyVal::Array(entries) = doc.get(root) {
-                                for &entry_id in entries {
-                                    if let RubyVal::Array(items) = doc.get(entry_id) {
-                                        if items.len() >= 2 {
-                                            if let RubyVal::String { raw: name_raw, .. } =
-                                                doc.get(items[1])
-                                            {
-                                                if decode_ruby_bytes(name_raw) == "MTool_Cheat_Hook"
-                                                {
-                                                    return true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    return contains_subslice(&raw, b"MTool_Cheat_Hook");
                 }
             }
             RgssHookKind::RgssArchive => {
                 if let Some(parent) = path.parent() {
                     let ini = parent.join("Game.ini");
                     if let Ok(raw) = fs::read(&ini) {
-                        let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
-                        return cow.contains("Scripts_mtool");
+                        let (decoded, _) = decode_utf8_or_sjis(&raw);
+                        return decoded.contains("Scripts_mtool");
                     }
                 }
             }
@@ -293,6 +419,38 @@ fn inject_hook_into_scripts_bytes(
 }
 
 pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool, String)> {
+    if let Some(unity_root) = find_unity_mono_root(game_dir) {
+        let src_dll = unity_overlay_dll_src();
+        if !src_dll.is_file() {
+            return Ok((
+                false,
+                format!(
+                    "Unity Mono 外掛範本已就緒（overlays\\MToolUnityOverlay.cs），請先編譯出 {} 並於遊戲安裝 BepInEx 5 後即可一鍵部署",
+                    src_dll.display()
+                ),
+            ));
+        }
+        let bep_plugins = unity_root.join("BepInEx").join("plugins");
+        if !bep_plugins.is_dir() {
+            return Ok((
+                false,
+                format!(
+                    "尚未偵測到 BepInEx 5（找不到 {}）。請先將 BepInEx 5 解壓至遊戲資料夾後再按安裝",
+                    bep_plugins.display()
+                ),
+            ));
+        }
+        let dst_dll = bep_plugins.join("MToolUnityOverlay.dll");
+        fs::copy(&src_dll, &dst_dll)?;
+        return Ok((
+            true,
+            format!(
+                "已安裝 Unity Mono 遊戲內外掛至 {}（遊戲中按 F10 呼出）",
+                dst_dll.display()
+            ),
+        ));
+    }
+
     if let Some(idx) = find_nwjs_index_html(game_dir) {
         let src_js = overlay_js_src();
         if !src_js.exists() {
@@ -303,7 +461,8 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
         }
         create_save_backup(&idx, game_name)?;
         if let Some(parent) = idx.parent() {
-            fs::copy(&src_js, parent.join("mtool_nwjs_overlay.js"))?;
+            let js_bytes = fs::read(&src_js)?;
+            atomic_write(&parent.join("mtool_nwjs_overlay.js"), &js_bytes)?;
         }
         let raw_bytes = fs::read(&idx)?;
         let mut html = String::from_utf8_lossy(&raw_bytes).into_owned();
@@ -315,7 +474,7 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
             } else {
                 html.push_str(&format!("\n{HTML_TAG}\n"));
             }
-            fs::write(&idx, html.as_bytes())?;
+            atomic_write(&idx, html.as_bytes())?;
         }
         return Ok((
             true,
@@ -344,16 +503,18 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
                     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
                     let re = RE.get_or_init(|| {
                         Regex::new(
-                            r"(?s)# === MTOOL_RGSS_CHEAT_HOOK_START ===.*?# === MTOOL_RGSS_CHEAT_HOOK_END ===",
+                            r"(?s)(?:# encoding: utf-8\r?\n)?# === MTOOL_RGSS_CHEAT_HOOK_START ===.*?# === MTOOL_RGSS_CHEAT_HOOK_END ===",
                         )
                         .expect("valid RGSS hook marker regex")
                     });
-                    txt = re.replace(&txt, hook_code.trim()).into_owned();
+                    txt = re
+                        .replace(&txt, regex::NoExpand(hook_code.trim()))
+                        .into_owned();
                 } else {
                     txt.push_str("\n\n");
                     txt.push_str(&hook_code);
                 }
-                fs::write(&path, encode_utf8_or_sjis(&txt, was_sjis))?;
+                atomic_write(&path, &encode_utf8_or_sjis(&txt, was_sjis))?;
                 return Ok((
                     true,
                     format!(
@@ -366,7 +527,7 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
                 create_save_backup(&path, game_name)?;
                 let raw = fs::read(&path)?;
                 let out_bytes = inject_hook_into_scripts_bytes(&raw, &hook_code)?;
-                fs::write(&path, out_bytes)?;
+                atomic_write(&path, &out_bytes)?;
                 return Ok((
                     true,
                     format!("已成功注入 RGSS Scripts 即時修改外掛 -> {}", path.display()),
@@ -393,13 +554,13 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
                         let data_dir = parent.join("Data");
                         fs::create_dir_all(&data_dir)?;
                         let hooked_scripts = data_dir.join(format!("Scripts_mtool.{ext}"));
-                        fs::write(&hooked_scripts, out_bytes)?;
+                        atomic_write(&hooked_scripts, &out_bytes)?;
 
                         let ini_path = parent.join("Game.ini");
                         create_save_backup(&ini_path, game_name)?;
                         let ini_raw = fs::read(&ini_path)?;
                         let ini_out = patch_game_ini_bytes(&ini_raw, ext);
-                        fs::write(&ini_path, ini_out)?;
+                        atomic_write(&ini_path, &ini_out)?;
                         return Ok((
                             true,
                             format!(
@@ -420,6 +581,21 @@ pub fn install_live_hook(game_dir: &Path, game_name: &str) -> CheatResult<(bool,
 }
 
 pub fn uninstall_live_hook(game_dir: &Path) -> CheatResult<(bool, String)> {
+    if let Some(unity_root) = find_unity_mono_root(game_dir) {
+        let dst_dll = unity_root
+            .join("BepInEx")
+            .join("plugins")
+            .join("MToolUnityOverlay.dll");
+        if dst_dll.is_file() {
+            fs::remove_file(&dst_dll)?;
+            return Ok((
+                true,
+                format!("已移除 Unity Mono 外掛: {}", dst_dll.display()),
+            ));
+        }
+        return Ok((false, "未偵測到已安裝的 Unity Mono 外掛".to_string()));
+    }
+
     if let Some(idx) = find_nwjs_index_html(game_dir) {
         if let Some(parent) = idx.parent() {
             let dst_js = parent.join("mtool_nwjs_overlay.js");
@@ -435,7 +611,7 @@ pub fn uninstall_live_hook(game_dir: &Path) -> CheatResult<(bool, String)> {
         }
         let raw_bytes = fs::read(&idx)?;
         let html = String::from_utf8_lossy(&raw_bytes).replace(HTML_TAG, "");
-        fs::write(&idx, html.as_bytes())?;
+        atomic_write(&idx, html.as_bytes())?;
         return Ok((
             true,
             format!("已從 index.html 移除外掛標籤: {}", idx.display()),
@@ -443,16 +619,23 @@ pub fn uninstall_live_hook(game_dir: &Path) -> CheatResult<(bool, String)> {
     }
 
     if let Some((kind, path)) = find_rgss_hook_target(game_dir) {
+        let installed = is_live_hook_installed(game_dir);
         match kind {
             RgssHookKind::RubyFile | RgssHookKind::ScriptsMarshal => {
                 if restore_original_backup(&path) {
                     return Ok((true, format!("已還原原始腳本備份: {}", path.display())));
                 }
+                if installed {
+                    return Err(CheatError::NotFound(format!(
+                        "偵測到已安裝外掛但找不到原始備份 ({}.orig.bak)，無法自動還原",
+                        path.display()
+                    )));
+                }
             }
             RgssHookKind::RgssArchive => {
                 if let Some(parent) = path.parent() {
                     let ini_path = parent.join("Game.ini");
-                    let _ = restore_original_backup(&ini_path);
+                    let ini_restored = restore_original_backup(&ini_path);
                     let data_dir = parent.join("Data");
                     if let Ok(rd) = fs::read_dir(&data_dir) {
                         for entry in rd.flatten() {
@@ -462,6 +645,12 @@ pub fn uninstall_live_hook(game_dir: &Path) -> CheatResult<(bool, String)> {
                                 }
                             }
                         }
+                    }
+                    if !ini_restored && installed {
+                        return Err(CheatError::NotFound(format!(
+                            "已移除 Scripts_mtool，但找不到 {} 的原始備份，請手動檢查 Game.ini",
+                            ini_path.display()
+                        )));
                     }
                     return Ok((
                         true,
@@ -475,11 +664,15 @@ pub fn uninstall_live_hook(game_dir: &Path) -> CheatResult<(bool, String)> {
     Ok((false, "未偵測到已安裝的腳本外掛".to_string()))
 }
 
-fn resolve_bridge_dir(game_dir: &Path, engine: &str) -> Option<(PathBuf, bool)> {
+pub fn resolve_bridge_dir(game_dir: &Path, engine: &str) -> Option<(PathBuf, bool)> {
     if matches!(engine, "RMMV" | "RMMZ" | "TyranoScript") {
         let target_dir = if let Some(idx) = find_nwjs_index_html(game_dir) {
             match idx.parent() {
-                Some(p) if p.file_name().and_then(|s| s.to_str()) == Some("www") => {
+                Some(p)
+                    if p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("www")) =>
+                {
                     p.parent().unwrap_or(p).to_path_buf()
                 }
                 Some(p) => p.to_path_buf(),
@@ -491,6 +684,18 @@ fn resolve_bridge_dir(game_dir: &Path, engine: &str) -> Option<(PathBuf, bool)> 
         return Some((target_dir, true));
     }
     if engine.starts_with("RGSS") {
+        if let Some((kind, target_path)) = find_rgss_hook_target(game_dir) {
+            let dir = match kind {
+                RgssHookKind::ScriptsMarshal | RgssHookKind::RubyFile => target_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf),
+                RgssHookKind::RgssArchive => target_path.parent().map(Path::to_path_buf),
+            };
+            if let Some(d) = dir {
+                return Some((d, false));
+            }
+        }
         for sub in [
             game_dir.to_path_buf(),
             game_dir.join("Game"),
@@ -502,22 +707,36 @@ fn resolve_bridge_dir(game_dir: &Path, engine: &str) -> Option<(PathBuf, bool)> 
         }
         return Some((game_dir.to_path_buf(), false));
     }
+    if engine == "Unity_Mono" {
+        if let Some(root) = find_unity_mono_root(game_dir) {
+            if is_unity_hook_installed_in(&root) {
+                return Some((root, true));
+            }
+        }
+        return None;
+    }
     None
 }
 
 pub fn send_live_command(game_dir: &Path, engine: &str, cmd: &Value) -> CheatResult<bool> {
+    static CMD_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some((target_dir, is_nwjs)) = resolve_bridge_dir(game_dir, engine) else {
         return Ok(false);
     };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = CMD_SEQ.fetch_add(1, Ordering::Relaxed);
 
     if is_nwjs {
-        let cmd_file = target_dir.join(".mtool_live_cmd.json");
+        let cmd_file = target_dir.join(format!(".mtool_live_cmd_{ts_ms}_{seq:012}.json"));
         let text = serde_json::to_string(cmd)?;
-        fs::write(&cmd_file, text.as_bytes())?;
+        atomic_write(&cmd_file, text.as_bytes())?;
         return Ok(true);
     }
 
-    let cmd_file = target_dir.join(".mtool_rgss_cmd.txt");
+    let cmd_file = target_dir.join(format!(".mtool_rgss_cmd_{ts_ms}_{seq:012}.txt"));
     let act = cmd.get("action").and_then(Value::as_str).unwrap_or("");
     let line = match act {
         "set_gold" => format!(
@@ -566,15 +785,20 @@ pub fn send_live_command(game_dir: &Path, engine: &str, cmd: &Value) -> CheatRes
             "ALLITEMS:{}\n",
             cmd.get("value").and_then(Value::as_i64).unwrap_or(99)
         ),
+        "no_encounter" => format!(
+            "NOENC:{}\n",
+            if cmd.get("value").and_then(Value::as_bool).unwrap_or(false) {
+                1
+            } else {
+                0
+            }
+        ),
+        "heal_all" => "HEALALL:1\n".to_string(),
         _ => String::new(),
     };
 
     if !line.is_empty() {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cmd_file)?;
-        f.write_all(line.as_bytes())?;
+        atomic_write(&cmd_file, line.as_bytes())?;
         return Ok(true);
     }
     Ok(false)
@@ -588,45 +812,95 @@ pub struct LiveState {
     pub raw_summary: String,
 }
 
-pub fn read_live_state(game_dir: &Path, engine: &str) -> Option<LiveState> {
-    let (target_dir, is_nwjs) = resolve_bridge_dir(game_dir, engine)?;
-    let (state_file, cmd_file) = if is_nwjs {
+fn has_pending_cmd(target_dir: &Path, prefix: &str, ext: &str) -> bool {
+    let Ok(rd) = fs::read_dir(target_dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(prefix) && n.ends_with(ext))
+    })
+}
+
+pub fn read_live_state_from_bridge(target_dir: &Path, is_nwjs: bool) -> LiveState {
+    let (state_file, prefix, ext) = if is_nwjs {
         (
             target_dir.join(".mtool_live_state.json"),
-            target_dir.join(".mtool_live_cmd.json"),
+            ".mtool_live_cmd_",
+            ".json",
         )
     } else {
         (
             target_dir.join(".mtool_rgss_state.json"),
-            target_dir.join(".mtool_rgss_cmd.txt"),
+            ".mtool_rgss_cmd_",
+            ".txt",
         )
     };
 
-    let pending = cmd_file.exists();
+    let pending = has_pending_cmd(target_dir, prefix, ext);
     if !state_file.exists() {
-        return Some(LiveState {
+        return LiveState {
             connected: false,
             pending,
             ..Default::default()
-        });
+        };
     }
 
-    let meta = fs::metadata(&state_file).ok()?;
-    let mtime = meta.modified().ok()?;
+    let Ok(meta) = fs::metadata(&state_file) else {
+        return LiveState {
+            connected: false,
+            pending,
+            ..Default::default()
+        };
+    };
+    let mtime = match meta.modified() {
+        Ok(t) => t,
+        Err(_) => {
+            return LiveState {
+                connected: false,
+                pending,
+                ..Default::default()
+            };
+        }
+    };
+    let file_len = meta.len();
     let age = SystemTime::now()
         .duration_since(mtime)
         .map(|d| d.as_secs_f64())
         .unwrap_or(999.0);
 
-    let text = fs::read_to_string(&state_file).unwrap_or_default();
-    let raw_summary = parse_live_state_summary(&text);
+    type LiveStateCache = HashMap<PathBuf, (SystemTime, u64, String)>;
+    static LIVE_STATE_CACHE: OnceLock<Mutex<LiveStateCache>> = OnceLock::new();
+    let cache = LIVE_STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached_summary = cache.lock().ok().and_then(|map| {
+        map.get(&state_file)
+            .filter(|(t, l, _)| *t == mtime && *l == file_len)
+            .map(|(_, _, s)| s.clone())
+    });
+    let raw_summary = match cached_summary {
+        Some(s) => s,
+        None => match fs::read_to_string(&state_file) {
+            Ok(text) => {
+                let s = parse_live_state_summary(&text);
+                if let Ok(mut map) = cache.lock() {
+                    if map.len() >= 16 && !map.contains_key(&state_file) {
+                        map.clear();
+                    }
+                    map.insert(state_file, (mtime, file_len, s.clone()));
+                }
+                s
+            }
+            Err(_) => String::new(),
+        },
+    };
 
-    Some(LiveState {
+    LiveState {
         connected: age < 3.5,
         pending,
         age_sec: (age * 10.0).round() / 10.0,
         raw_summary,
-    })
+    }
 }
 
 #[cfg(test)]
