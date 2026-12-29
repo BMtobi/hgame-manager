@@ -31,17 +31,17 @@ use crate::cloud_sync::{
     CloudPatchIndex, ExportReport, SyncStatusSummary,
 };
 use crate::cover_manager::{
-    build_cover_index, fetch_cover_image_by_code, fetch_cover_image_from_url,
-    fetch_cover_image_from_url_opts, grab_image_from_clipboard, set_custom_cover_from_file,
-    set_custom_cover_from_image,
+    build_cover_index, delete_orphan_covers, fetch_cover_image_by_code, fetch_cover_image_from_url,
+    fetch_cover_image_from_url_opts, grab_image_from_clipboard, scan_orphan_covers,
+    set_custom_cover_from_file, set_custom_cover_from_image, OrphanCoverScan,
 };
 use crate::game_scanner::{
     add_extra_game_folder, add_library_root, detect_bound_game, detect_single_game,
-    library_display_name, load_filter_presets, load_library_cache, load_library_roots,
-    load_startup_config, next_library_cache_seq, normalize_bound_game_entry,
-    remove_extra_game_folder, remove_library_root, save_filter_presets, save_library_cache_seq,
-    save_sort_pref, scan_multiple_libraries_with_bound, scan_single_library, sort_game_entries,
-    GameEntry, SavedFilterPreset,
+    library_display_name, load_filter_presets, load_le_proc_path, load_library_cache,
+    load_library_roots, load_startup_config, next_library_cache_seq, normalize_bound_game_entry,
+    remove_extra_game_folder, remove_library_root, save_filter_presets, save_le_proc_path,
+    save_library_cache_seq, save_sort_pref, scan_multiple_libraries_with_bound,
+    scan_single_library, sort_game_entries, GameEntry, SavedFilterPreset,
 };
 use crate::live_hook::{
     install_live_hook, is_live_hook_installed, read_live_state_from_bridge, resolve_bridge_dir,
@@ -61,9 +61,9 @@ use crate::metadata::{
     get_game_last_played, get_game_release_date, get_game_source_explicit, get_game_store_urls,
     get_game_tags, get_game_tags_slice, load_metadata_checked, normalize_collections,
     normalize_path_key, normalize_ra_code, normalize_rating, normalize_release_date,
-    normalize_rj_code, normalize_steam_id, normalize_tags, record_game_last_played,
-    resolve_saved_exe_path, save_metadata, set_game_exe_path, set_game_exe_path_in_memory,
-    set_game_tags, MetadataMap, MetadataUndoStack, StoreBundle,
+    normalize_rj_code, normalize_steam_id, normalize_tags, parse_launch_args,
+    record_game_last_played, resolve_saved_exe_path, save_metadata, set_game_exe_path,
+    set_game_exe_path_in_memory, set_game_tags, MetadataMap, MetadataUndoStack, StoreBundle,
 };
 use crate::save_es3::UnityEs3SaveEditor;
 use crate::save_godot::GodotTextSaveEditor;
@@ -484,6 +484,8 @@ struct MetaModalState {
     notes_input: String,
     install_path_input: String,
     exe_path_input: String,
+    use_locale_emulator: bool,
+    launch_args_input: String,
     status_msg: String,
 }
 
@@ -598,6 +600,7 @@ enum SidebarAction {
     SwitchGame(String),
     OpenCheat(String),
     Launch(String),
+    LaunchWithLe(String),
     OpenFolder(String),
     OpenStore(String),
     PickExe(String),
@@ -772,6 +775,11 @@ pub struct CheatGuiApp {
     metadata_backups_cache: Option<Vec<BackupEntry>>,
     batch_edit_modal_open: bool,
     detail_advanced_open: bool,
+
+    // v1.4.0 state
+    le_proc_path: String,
+    orphan_cover_scan: Option<OrphanCoverScan>,
+    orphan_cover_confirm: bool,
 }
 
 impl CheatGuiApp {
@@ -987,6 +995,9 @@ impl CheatGuiApp {
             metadata_backups_cache: None,
             batch_edit_modal_open: false,
             detail_advanced_open: false,
+            le_proc_path: load_le_proc_path(),
+            orphan_cover_scan: None,
+            orphan_cover_confirm: false,
         };
         app.rebuild_unified_library();
         app.ensure_gallery_cache();
@@ -1163,6 +1174,9 @@ impl CheatGuiApp {
             metadata_backups_cache: None,
             batch_edit_modal_open: false,
             detail_advanced_open: false,
+            le_proc_path: String::new(),
+            orphan_cover_scan: None,
+            orphan_cover_confirm: false,
         };
         app.rebuild_unified_library();
         app.ensure_gallery_cache();
@@ -1192,6 +1206,8 @@ impl CheatGuiApp {
         );
         self.cached_exe_exists = None;
         self.cached_can_unbind = None;
+        self.orphan_cover_scan = None;
+        self.orphan_cover_confirm = false;
         let valid_keys: HashSet<&str> = self
             .unified_games
             .iter()
@@ -2254,6 +2270,8 @@ impl CheatGuiApp {
 
     fn invalidate_cover(&mut self, meta_key: &str, new_path: PathBuf) {
         self.cover_index_cache = None;
+        self.orphan_cover_scan = None;
+        self.orphan_cover_confirm = false;
         self.cover_req_seq = self.cover_req_seq.wrapping_add(1);
         self.cover_active_req.remove(meta_key);
         self.cover_loading.remove(meta_key);
@@ -2573,6 +2591,14 @@ impl CheatGuiApp {
     }
 
     fn launch_game_at(&mut self, meta_key: &str) {
+        self.launch_game_inner(meta_key, false);
+    }
+
+    pub(super) fn launch_game_with_le(&mut self, meta_key: &str) {
+        self.launch_game_inner(meta_key, true);
+    }
+
+    fn launch_game_inner(&mut self, meta_key: &str, force_le: bool) {
         let Some(entry) = self.find_unified_entry(meta_key).cloned() else {
             self.status_toast = "⚠ 找不到對應的遊戲條目".to_string();
             return;
@@ -2596,7 +2622,24 @@ impl CheatGuiApp {
             self.status_toast = "🔒 此遊戲尚未安裝於本機".to_string();
             return;
         };
-        let msg = Self::launch_game(game);
+        let (use_le, raw_args) = self
+            .metadata
+            .get(meta_key)
+            .map(|m| (force_le || m.use_locale_emulator, m.launch_args.as_str()))
+            .unwrap_or((force_le, ""));
+        let parsed_args = parse_launch_args(raw_args);
+        let msg = if use_le {
+            let le_path_str = self.le_proc_path.trim();
+            let le_path = Path::new(le_path_str);
+            if le_path_str.is_empty() || !le_path.is_absolute() || !le_path.is_file() {
+                self.status_toast =
+                    "請先在「資料庫」設定 Locale Emulator (LEProc.exe) 的完整路徑".to_string();
+                return;
+            }
+            Self::launch_game_via_le(game, le_path, &parsed_args)
+        } else {
+            Self::launch_game_with_args(game, &parsed_args)
+        };
         if msg.starts_with("🚀") {
             if self.metadata_load_blocked {
                 self.status_toast = format!("{msg}（⚠ 因 metadata 載入失敗未紀錄遊玩時間）");
@@ -2611,6 +2654,39 @@ impl CheatGuiApp {
             self.rebuild_unified_library();
         }
         self.status_toast = msg;
+    }
+
+    fn launch_game_via_le(game: &GameEntry, le_proc: &Path, args: &[String]) -> String {
+        let Some(exe) = &game.exe_path else {
+            return "❌ 找不到此遊戲的執行檔 (.exe)".to_string();
+        };
+        let mut cmd = Command::new(le_proc);
+        cmd.arg(exe).args(args);
+        if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        match cmd.spawn() {
+            Ok(_) => format!("🚀 已透過 Locale Emulator 啟動遊戲: {}", exe.display()),
+            Err(e) => format!("❌ Locale Emulator 啟動失敗: {e}"),
+        }
+    }
+
+    fn launch_game_with_args(game: &GameEntry, args: &[String]) -> String {
+        if args.is_empty() {
+            return Self::launch_game(game);
+        }
+        let Some(exe) = &game.exe_path else {
+            return "❌ 找不到此遊戲的執行檔 (.exe)".to_string();
+        };
+        let mut cmd = Command::new(exe);
+        cmd.args(args);
+        if let Some(parent) = exe.parent() {
+            cmd.current_dir(parent);
+        }
+        match cmd.spawn() {
+            Ok(_) => format!("🚀 已啟動遊戲: {}", exe.display()),
+            Err(e) => format!("❌ 啟動失敗: {e}"),
+        }
     }
 
     fn launch_game(game: &GameEntry) -> String {
@@ -3501,6 +3577,8 @@ impl CheatGuiApp {
                     .map(|p| p.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
+        let use_locale_emulator = meta_opt.is_some_and(|m| m.use_locale_emulator);
+        let launch_args_input = meta_opt.map(|m| m.launch_args.clone()).unwrap_or_default();
         self.meta_modal = Some(MetaModalState {
             meta_key,
             folder_display,
@@ -3515,6 +3593,8 @@ impl CheatGuiApp {
             notes_input: entry.notes,
             install_path_input,
             exe_path_input,
+            use_locale_emulator,
+            launch_args_input,
             status_msg: String::new(),
         });
     }
@@ -3871,6 +3951,8 @@ impl eframe::App for CheatGuiApp {
             self.pending_dirty_action = None;
             self.sync_detail_open = false;
             self.health_modal_open = false;
+            self.orphan_cover_scan = None;
+            self.orphan_cover_confirm = false;
             self.import_preview_state = None;
             self.metadata_backup_modal_open = false;
             self.metadata_backups_cache = None;
@@ -4214,26 +4296,34 @@ mod tests {
 
     #[test]
     fn no_emoji_variation_selector_fe0f_in_gui_rs() {
+        fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_rs(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
         let fe0f = char::from_u32(0xFE0F).unwrap();
         let gui_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("gui");
-        let mut checked = 0usize;
-        for entry in std::fs::read_dir(&gui_dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                assert!(
-                    !text.contains(fe0f),
-                    "{} must contain zero U+FE0F characters",
-                    path.display()
-                );
-                checked += 1;
-            }
+        let mut files = Vec::new();
+        collect_rs(&gui_dir, &mut files);
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(
+                !text.contains(fe0f),
+                "{} must contain zero U+FE0F characters",
+                path.display()
+            );
         }
         assert!(
-            checked >= 7,
-            "expected at least 7 gui module files, checked {checked}"
+            files.len() >= 11,
+            "expected at least 11 gui module files (including modals/), checked {}",
+            files.len()
         );
     }
 
@@ -4536,6 +4626,8 @@ mod tests {
             "更新筆記",
             &ext_dir.to_string_lossy(),
             "bin/DoesNotExist.exe",
+            false,
+            "",
         );
         assert!(err.is_err());
         assert_eq!(
@@ -4563,8 +4655,12 @@ mod tests {
             "更新筆記",
             &ext_dir.to_string_lossy(),
             "bin/CustomStart.exe",
+            true,
+            "-popupwindow \"--lang=ja\"",
         )
         .expect("meta modal save with relative exe should succeed");
+        assert!(app.metadata[key].use_locale_emulator);
+        assert_eq!(app.metadata[key].launch_args, "-popupwindow \"--lang=ja\"");
 
         assert_eq!(app.metadata[key].exe_path, "bin/CustomStart.exe");
         assert_eq!(
@@ -4594,6 +4690,8 @@ mod tests {
             Some(5),
             "更新筆記",
             &ext_dir.to_string_lossy(),
+            "",
+            false,
             "",
         )
         .expect("clearing exe_path should restore auto-detected exe");
@@ -4641,6 +4739,8 @@ mod tests {
                 None,
                 "",
                 &ext_dir.to_string_lossy(),
+                "",
+                false,
                 "",
             )
             .is_err());

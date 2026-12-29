@@ -1,6 +1,6 @@
 [package]
 name = "hgame_manager"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 description = "Hgame管理 — Rust 原生 Steam 風格跨平台遊戲庫管理、離線標籤系統、多引擎存檔編輯與即時修改工具"
 

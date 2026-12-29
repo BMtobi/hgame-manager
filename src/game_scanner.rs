@@ -70,6 +70,8 @@ struct CheatConfig {
     catalog_md_path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filter_presets: Vec<SavedFilterPreset>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub le_proc_path: String,
 }
 
 #[allow(dead_code)]
@@ -112,6 +114,18 @@ pub fn load_filter_presets() -> Vec<SavedFilterPreset> {
 pub fn save_filter_presets(presets: &[SavedFilterPreset]) {
     let mut cfg = load_config();
     cfg.filter_presets = presets.to_vec();
+    write_config(&cfg);
+}
+
+#[allow(dead_code)]
+pub fn load_le_proc_path() -> String {
+    load_config().le_proc_path
+}
+
+#[allow(dead_code)]
+pub fn save_le_proc_path(path: &str) {
+    let mut cfg = load_config();
+    cfg.le_proc_path = path.trim().to_string();
     write_config(&cfg);
 }
 
@@ -2149,5 +2163,24 @@ mod tests {
         assert_eq!(partial.filter_presets[0].name, "快速檢視");
         assert!(partial.filter_presets[0].tags.is_empty());
         assert!(partial.filter_presets[0].search_query.is_empty());
+    }
+
+    #[test]
+    fn le_proc_path_backward_compat_and_roundtrip() {
+        let legacy_json = r#"{"library_roots":["C:/Games"]}"#;
+        let legacy_cfg: CheatConfig = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert!(legacy_cfg.le_proc_path.is_empty());
+
+        let serialized_empty = serde_json::to_string(&legacy_cfg).expect("serialize empty");
+        assert!(!serialized_empty.contains("le_proc_path"));
+
+        let cfg = CheatConfig {
+            le_proc_path: r"C:\Tools\LocaleEmulator\LEProc.exe".to_string(),
+            ..legacy_cfg
+        };
+        let encoded = serde_json::to_string_pretty(&cfg).expect("serialize le_proc_path");
+        let decoded: CheatConfig =
+            serde_json::from_str(&encoded).expect("deserialize le_proc_path");
+        assert_eq!(decoded.le_proc_path, r"C:\Tools\LocaleEmulator\LEProc.exe");
     }
 }

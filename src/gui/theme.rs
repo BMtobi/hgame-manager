@@ -21,6 +21,38 @@ pub(super) const DISABLED_BG: Color32 = Color32::from_rgb(30, 36, 46);
 pub(super) const DISABLED_TEXT: Color32 = Color32::from_rgb(100, 116, 139);
 pub(super) const PLAYED_TAG: &str = "已遊玩";
 
+// Badge & semantic status design tokens
+pub(super) const BADGE_INSTALLED_BG: Color32 = Color32::from_rgb(20, 83, 45);
+pub(super) const BADGE_INSTALLED_FG: Color32 = Color32::from_rgb(134, 239, 172);
+pub(super) const BADGE_UNINSTALLED_BG: Color32 = Color32::from_rgb(51, 65, 85);
+pub(super) const BADGE_UNINSTALLED_FG: Color32 = Color32::from_rgb(203, 213, 225);
+pub(super) const BADGE_SOURCE_BG: Color32 = Color32::from_rgb(49, 46, 129);
+pub(super) const BADGE_SOURCE_FG: Color32 = Color32::from_rgb(199, 210, 254);
+pub(super) const BADGE_RATING_BG: Color32 = Color32::from_rgb(120, 53, 15);
+pub(super) const BADGE_RATING_FG: Color32 = Color32::from_rgb(253, 224, 71);
+pub(super) const BADGE_PATCH_BG: Color32 = Color32::from_rgb(26, 35, 47);
+pub(super) const BADGE_PATCH_BORDER: Color32 = Color32::from_rgb(48, 63, 84);
+#[allow(dead_code)]
+pub(super) const BADGE_PATCH_OK_BG: Color32 = Color32::from_rgb(20, 83, 45);
+pub(super) const BADGE_PATCH_OK_FG: Color32 = Color32::from_rgb(74, 222, 128);
+pub(super) const BADGE_PATCH_INFO_FG: Color32 = Color32::from_rgb(96, 165, 250);
+pub(super) const BADGE_PATCH_WARN_BG: Color32 = Color32::from_rgb(48, 34, 18);
+pub(super) const BADGE_PATCH_WARN_BORDER: Color32 = Color32::from_rgb(180, 83, 9);
+pub(super) const BADGE_PATCH_WARN_FG: Color32 = Color32::from_rgb(251, 191, 36);
+#[allow(dead_code)]
+pub(super) const BADGE_PATCH_ERR_BG: Color32 = Color32::from_rgb(69, 26, 26);
+pub(super) const BADGE_PATCH_ERR_FG: Color32 = Color32::from_rgb(248, 113, 113);
+
+pub(super) fn patch_status_color(status: &str) -> Color32 {
+    match status {
+        "不需補丁" => BADGE_PATCH_OK_FG,
+        "官方補丁" => BADGE_PATCH_INFO_FG,
+        "社群補丁（未驗證）" => BADGE_PATCH_WARN_FG,
+        "需要補丁（無可靠來源）" => BADGE_PATCH_ERR_FG,
+        _ => TEXT_MUTED,
+    }
+}
+
 pub(super) fn render_numeric_stepper_str(
     ui: &mut egui::Ui,
     raw: &str,

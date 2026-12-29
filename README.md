@@ -4,7 +4,7 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange?style=flat-square&logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-0078D6?style=flat-square&logo=windows)
-![Version](https://img.shields.io/badge/Release-v1.3.0-1C9A4E?style=flat-square)
+![Version](https://img.shields.io/badge/Release-v1.4.0-1C9A4E?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-66C0F4?style=flat-square)
 
 <p align="center">
@@ -155,6 +155,11 @@ hgame_manager.exe --install-all-hooks   # 批次安裝支援遊戲的 F10 即時
 
 ## 版本紀錄
 
+- **v1.4.0**：
+  - **Locale Emulator 與啟動參數**：支援於「資料庫」指定 `LEProc.exe` 絕對路徑，於「編輯資訊」設定個別遊戲啟動參數（雙引號與反斜線跳脫解析，不經過 shell）與預設透過 LE 啟動，並於已安裝遊戲右鍵選單提供「以 Locale Emulator 啟動」。
+  - **健康檢查安全孤兒封面清理**：新增「空間清理（孤兒封面）」面板，手動掃描 `covers/` 並保護所有已安裝、未安裝清單與自訂封面（絕不刪除 `.orig` 備份）；具備兩段式確認、掃描狀態防呆與刪除前重新比對防護。
+  - **模組化與視覺一致性**：將 `src/gui/modals.rs` 細分為 5 個領域子模組（`src/gui/modals/`），並將詳情頁重複的徽章與補丁狀態色彩收斂為 `src/gui/theme.rs` 統一常數。
+  - 補齊 76 項自動化單元測試。
 - **v1.3.0**：
   - 將 12,648 行 `gui.rs` 模組化拆分為 7 個清晰子模組（`src/gui/`）。
   - 全面移除舊版命名品牌字樣，統一使用 `live_*` / `LiveUnityOverlay.cs`（保留舊版 hook 偵測與清理相容）。

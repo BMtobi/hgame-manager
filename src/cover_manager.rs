@@ -1,6 +1,6 @@
 //! Cover Cache Manager, Clipboard Image/URL Grabber & Online Cover Downloader.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -537,6 +537,226 @@ pub fn grab_image_from_clipboard() -> CheatResult<(DynamicImage, String)> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Safe Orphan Cover Cleaner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanCoverScan {
+    pub files: Vec<(PathBuf, u64)>,
+    pub total_bytes: u64,
+}
+
+fn is_cover_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "webp" | "jpg" | "jpeg" | "png" | "bmp" | "gif"
+    )
+}
+
+fn insert_live_cover_ref(refs: &mut HashSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    refs.insert(trimmed.to_ascii_lowercase());
+    refs.insert(sanitize_name(trimmed).to_ascii_lowercase());
+
+    let p = Path::new(trimmed);
+    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+        if !fname.is_empty() {
+            refs.insert(fname.to_ascii_lowercase());
+            refs.insert(sanitize_name(fname).to_ascii_lowercase());
+        }
+    }
+    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+        if !stem.is_empty() {
+            refs.insert(stem.to_ascii_lowercase());
+            refs.insert(sanitize_name(stem).to_ascii_lowercase());
+        }
+    }
+}
+
+/// Scan `covers_dir` (non-recursive) for image files not referenced by any installed/uninstalled
+/// entry or metadata record. Never touches `.orig`, `.bak`, subdirectories, or files outside `covers_dir`.
+#[allow(dead_code)]
+pub fn scan_orphan_covers_in_dir(
+    covers_dir: &Path,
+    entries: &[crate::catalog::UnifiedGameEntry],
+    metadata: &crate::metadata::MetadataMap,
+) -> OrphanCoverScan {
+    let mut live_refs: HashSet<String> = HashSet::new();
+
+    for entry in entries {
+        if let Some(cp) = entry.cover_path.as_deref() {
+            if let Some(fname) = cp.file_name().and_then(|s| s.to_str()) {
+                insert_live_cover_ref(&mut live_refs, fname);
+            }
+            if let Some(stem) = cp.file_stem().and_then(|s| s.to_str()) {
+                insert_live_cover_ref(&mut live_refs, stem);
+            }
+        }
+        insert_live_cover_ref(&mut live_refs, &entry.meta_key);
+        if let Some(fname) = entry.folder_name.as_deref() {
+            insert_live_cover_ref(&mut live_refs, fname);
+        }
+        insert_live_cover_ref(&mut live_refs, &entry.rj);
+        insert_live_cover_ref(&mut live_refs, &entry.ra);
+        let st = entry.steam_id.trim();
+        if !st.is_empty() {
+            insert_live_cover_ref(&mut live_refs, st);
+            insert_live_cover_ref(&mut live_refs, &format!("steam_{st}"));
+        }
+    }
+
+    for (key, meta) in metadata {
+        insert_live_cover_ref(&mut live_refs, key);
+        insert_live_cover_ref(&mut live_refs, &meta.rj);
+        insert_live_cover_ref(&mut live_refs, &meta.ra);
+        let st = meta.steam_id.trim();
+        if !st.is_empty() {
+            insert_live_cover_ref(&mut live_refs, st);
+            insert_live_cover_ref(&mut live_refs, &format!("steam_{st}"));
+        }
+        insert_live_cover_ref(&mut live_refs, &meta.custom_cover);
+    }
+
+    let Ok(rd) = fs::read_dir(covers_dir) else {
+        return OrphanCoverScan::default();
+    };
+
+    let mut files = Vec::new();
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let fname_low = fname.to_ascii_lowercase();
+        if fname_low.contains(".orig") || fname_low.ends_with(".bak") {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_cover_image_ext(ext) {
+            continue;
+        }
+        let stem_low = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem_sanitized = sanitize_name(&stem_low).to_ascii_lowercase();
+
+        if live_refs.contains(&fname_low)
+            || live_refs.contains(&stem_low)
+            || live_refs.contains(&stem_sanitized)
+        {
+            continue;
+        }
+
+        let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push((p, size));
+    }
+
+    files.sort_by(|a, b| {
+        let an =
+            a.0.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        let bn =
+            b.0.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        an.cmp(&bn).then_with(|| a.0.cmp(&b.0))
+    });
+    let total_bytes = files.iter().map(|(_, sz)| *sz).sum();
+    OrphanCoverScan { files, total_bytes }
+}
+
+/// Scan the active `<app_root>/covers` directory for unreferenced cover images.
+#[allow(dead_code)]
+pub fn scan_orphan_covers(
+    entries: &[crate::catalog::UnifiedGameEntry],
+    metadata: &crate::metadata::MetadataMap,
+) -> OrphanCoverScan {
+    scan_orphan_covers_in_dir(&covers_dir(), entries, metadata)
+}
+
+/// Safely delete specified orphan cover files inside `covers_dir`.
+/// Strictly rejects any path whose canonical parent directory is not `covers_dir`,
+/// as well as symlinks or non-files. Returns `(deleted_count, freed_bytes, errors)`.
+#[allow(dead_code)]
+pub fn delete_orphan_covers_in_dir(
+    covers_dir: &Path,
+    paths: &[PathBuf],
+) -> (usize, u64, Vec<String>) {
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+
+    let canon_dir = match fs::canonicalize(covers_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            if !paths.is_empty() {
+                errors.push(format!("無法存取封面目錄 {}: {e}", covers_dir.display()));
+            }
+            return (0, 0, errors);
+        }
+    };
+
+    for p in paths {
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("找不到檔案 {}: {e}", p.display()));
+                continue;
+            }
+        };
+        if !meta.file_type().is_file() {
+            errors.push(format!("已略過非一般檔案（拒絕刪除）: {}", p.display()));
+            continue;
+        }
+        let canon_p = match fs::canonicalize(p) {
+            Ok(cp) => cp,
+            Err(e) => {
+                errors.push(format!("無法解析路徑 {}: {e}", p.display()));
+                continue;
+            }
+        };
+        if canon_p.parent() != Some(canon_dir.as_path()) {
+            errors.push(format!("已拒絕刪除 covers 目錄外的檔案: {}", p.display()));
+            continue;
+        }
+        let sz = meta.len();
+        match fs::remove_file(&canon_p) {
+            Ok(()) => {
+                deleted += 1;
+                freed = freed.saturating_add(sz);
+            }
+            Err(e) => {
+                errors.push(format!("刪除失敗 {}: {e}", p.display()));
+            }
+        }
+    }
+
+    (deleted, freed, errors)
+}
+
+/// Safely delete specified orphan cover files inside the active `<app_root>/covers` directory.
+#[allow(dead_code)]
+pub fn delete_orphan_covers(paths: &[PathBuf]) -> (usize, u64, Vec<String>) {
+    delete_orphan_covers_in_dir(&covers_dir(), paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +854,124 @@ mod tests {
         assert!(hints.iter().any(|h| h == "steam_3711590"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_cover_scan_and_safe_delete() {
+        use crate::catalog::{InstallStatus, UnifiedGameEntry};
+        use crate::metadata::{GameMeta, MetadataMap};
+
+        let root = std::env::temp_dir().join(format!("hgame_orphan_cover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cdir = root.join("covers");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&cdir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let installed_cov = cdir.join("installed_game.webp");
+        let uninstalled_cov = cdir.join("rj990111.webp");
+        let custom_cov = cdir.join("special_custom.png");
+        let orphan_a = cdir.join("stale_old_game.webp");
+        let orphan_b = cdir.join("removed_thumb.jpg");
+        let orig_bak = cdir.join("keep.webp.orig.bak");
+        let outside_file = outside_dir.join("do_not_delete.webp");
+
+        fs::write(&installed_cov, vec![1u8; 100]).unwrap();
+        fs::write(&uninstalled_cov, vec![2u8; 120]).unwrap();
+        fs::write(&custom_cov, vec![3u8; 140]).unwrap();
+        fs::write(&orphan_a, vec![4u8; 200]).unwrap();
+        fs::write(&orphan_b, vec![5u8; 300]).unwrap();
+        fs::write(&orig_bak, vec![6u8; 50]).unwrap();
+        fs::write(&outside_file, vec![7u8; 80]).unwrap();
+
+        let entries = vec![
+            UnifiedGameEntry {
+                meta_key: "installed_game".to_string(),
+                display_name: "Installed".to_string(),
+                alt_titles: Vec::new(),
+                folder_name: Some("installed_game".to_string()),
+                install_status: InstallStatus::Installed,
+                source: "DLsite".to_string(),
+                rj: String::new(),
+                ra: String::new(),
+                steam_id: String::new(),
+                release_date: String::new(),
+                tags: Vec::new(),
+                collections: Vec::new(),
+                notes: String::new(),
+                rating: None,
+                last_played_ts: 0,
+                added_ts: 0,
+                latest_save_ts: 0,
+                cover_path: Some(installed_cov.clone()),
+                installed: None,
+                patch_info: None,
+                store_urls: Vec::new(),
+                in_curated_catalog: false,
+            },
+            UnifiedGameEntry {
+                meta_key: "dlsite:RJ990111".to_string(),
+                display_name: "Catalog Only".to_string(),
+                alt_titles: Vec::new(),
+                folder_name: None,
+                install_status: InstallStatus::Uninstalled,
+                source: "DLsite".to_string(),
+                rj: "RJ990111".to_string(),
+                ra: String::new(),
+                steam_id: String::new(),
+                release_date: String::new(),
+                tags: Vec::new(),
+                collections: Vec::new(),
+                notes: String::new(),
+                rating: None,
+                last_played_ts: 0,
+                added_ts: 0,
+                latest_save_ts: 0,
+                cover_path: None,
+                installed: None,
+                patch_info: None,
+                store_urls: Vec::new(),
+                in_curated_catalog: true,
+            },
+        ];
+
+        let mut meta = MetadataMap::new();
+        meta.insert(
+            "steam:424242".to_string(),
+            GameMeta {
+                custom_cover: "special_custom.png".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let scan = scan_orphan_covers_in_dir(&cdir, &entries, &meta);
+        assert_eq!(scan.files.len(), 2);
+        assert_eq!(scan.total_bytes, 500);
+        let found_names: Vec<&str> = scan
+            .files
+            .iter()
+            .filter_map(|(p, _)| p.file_name().and_then(|s| s.to_str()))
+            .collect();
+        assert_eq!(
+            found_names,
+            vec!["removed_thumb.jpg", "stale_old_game.webp"]
+        );
+
+        // Attempt deleting both orphans plus an outside path (must reject outside path!)
+        let mut to_delete: Vec<PathBuf> = scan.files.iter().map(|(p, _)| p.clone()).collect();
+        to_delete.push(outside_file.clone());
+        let (deleted, freed, errors) = delete_orphan_covers_in_dir(&cdir, &to_delete);
+        assert_eq!(deleted, 2);
+        assert_eq!(freed, 500);
+        assert_eq!(errors.len(), 1);
+        assert!(!orphan_a.exists());
+        assert!(!orphan_b.exists());
+        assert!(installed_cov.exists());
+        assert!(uninstalled_cov.exists());
+        assert!(custom_cov.exists());
+        assert!(orig_bak.exists());
+        assert!(outside_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

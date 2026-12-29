@@ -47,6 +47,10 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GameMeta {
     #[serde(default)]
@@ -78,6 +82,77 @@ pub struct GameMeta {
     pub install_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub custom_cover: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_locale_emulator: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_args: String,
+}
+
+/// Split a Windows command-line launch argument string into discrete tokens
+/// with proper double-quote and backslash-quote handling (no shell execution).
+#[allow(dead_code)]
+pub fn parse_launch_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut chars = raw.chars().peekable();
+
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+
+        let mut token = String::new();
+        let mut in_quotes = false;
+        let mut token_started = false;
+
+        while let Some(&c) = chars.peek() {
+            if !in_quotes && c.is_whitespace() {
+                break;
+            }
+            if c == '\\' {
+                let mut bs_count = 0usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    bs_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(bs_count / 2) {
+                        token.push('\\');
+                    }
+                    if bs_count % 2 == 1 {
+                        token.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = !in_quotes;
+                        chars.next();
+                    }
+                } else {
+                    for _ in 0..bs_count {
+                        token.push('\\');
+                    }
+                }
+                token_started = true;
+                continue;
+            }
+            if c == '"' {
+                chars.next();
+                in_quotes = !in_quotes;
+                token_started = true;
+                continue;
+            }
+            chars.next();
+            token.push(c);
+            token_started = true;
+        }
+
+        if token_started {
+            args.push(token);
+        }
+    }
+
+    args
 }
 
 pub type MetadataMap = BTreeMap<String, GameMeta>;
@@ -2236,5 +2311,61 @@ mod tests {
         assert_eq!(restored["g1"].display_name, "V1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_launch_args_handles_quotes_backslashes_and_empty() {
+        assert!(parse_launch_args("").is_empty());
+        assert!(parse_launch_args("   \t  ").is_empty());
+        assert_eq!(
+            parse_launch_args("--fullscreen --lang=ja"),
+            vec!["--fullscreen", "--lang=ja"]
+        );
+        assert_eq!(
+            parse_launch_args(r#"--save-dir "C:\My Games\Test" --debug"#),
+            vec!["--save-dir", r"C:\My Games\Test", "--debug"]
+        );
+        assert_eq!(
+            parse_launch_args(r#"--title "Say \"Hello\"""#),
+            vec!["--title", r#"Say "Hello""#]
+        );
+        assert_eq!(
+            parse_launch_args(r#""C:\Games\Dir\\" arg2"#),
+            vec![r"C:\Games\Dir\", "arg2"]
+        );
+        assert_eq!(
+            parse_launch_args(r#"foo"bar baz"qux"#),
+            vec!["foobar bazqux"]
+        );
+        assert_eq!(parse_launch_args(r#""""#), vec![""]);
+    }
+
+    #[test]
+    fn game_meta_launch_fields_backward_compat_and_roundtrip() {
+        let legacy_json = r#"{
+            "legacy_game": {
+                "display_name": "Legacy",
+                "rj": "RJ123456"
+            }
+        }"#;
+        let parsed: MetadataMap = serde_json::from_str(legacy_json).expect("legacy parse");
+        let entry = &parsed["legacy_game"];
+        assert!(!entry.use_locale_emulator);
+        assert!(entry.launch_args.is_empty());
+
+        let serialized_legacy = serde_json::to_string(&parsed).expect("serialize legacy");
+        assert!(!serialized_legacy.contains("use_locale_emulator"));
+        assert!(!serialized_legacy.contains("launch_args"));
+
+        let mut updated = parsed;
+        let m = updated.get_mut("legacy_game").unwrap();
+        m.use_locale_emulator = true;
+        m.launch_args = r#"--windowed "C:\Path With Spaces\cfg.ini""#.to_string();
+
+        let encoded = serde_json::to_string_pretty(&updated).expect("serialize updated");
+        let decoded: MetadataMap = serde_json::from_str(&encoded).expect("deserialize updated");
+        let d = &decoded["legacy_game"];
+        assert!(d.use_locale_emulator);
+        assert_eq!(d.launch_args, r#"--windowed "C:\Path With Spaces\cfg.ini""#);
     }
 }

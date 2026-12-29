@@ -88,7 +88,7 @@ impl CheatGuiApp {
                         ui.horizontal_wrapped(|ui| {
                             if caps.is_installed {
                                 Frame::none()
-                                    .fill(Color32::from_rgb(20, 83, 45))
+                                    .fill(BADGE_INSTALLED_BG)
                                     .rounding(Rounding::same(4.0))
                                     .inner_margin(Margin::symmetric(7.0, 2.0))
                                     .show(ui, |ui| {
@@ -96,12 +96,12 @@ impl CheatGuiApp {
                                             RichText::new("已安裝")
                                                 .size(11.5)
                                                 .strong()
-                                                .color(Color32::from_rgb(134, 239, 172)),
+                                                .color(BADGE_INSTALLED_FG),
                                         );
                                     });
                             } else {
                                 Frame::none()
-                                    .fill(Color32::from_rgb(51, 65, 85))
+                                    .fill(BADGE_UNINSTALLED_BG)
                                     .rounding(Rounding::same(4.0))
                                     .inner_margin(Margin::symmetric(7.0, 2.0))
                                     .show(ui, |ui| {
@@ -109,49 +109,43 @@ impl CheatGuiApp {
                                             RichText::new("未安裝")
                                                 .size(11.5)
                                                 .strong()
-                                                .color(Color32::from_rgb(203, 213, 225)),
+                                                .color(BADGE_UNINSTALLED_FG),
                                         );
                                     });
                             }
 
                             Frame::none()
-                                .fill(Color32::from_rgb(49, 46, 129))
+                                .fill(BADGE_SOURCE_BG)
                                 .rounding(Rounding::same(4.0))
                                 .inner_margin(Margin::symmetric(7.0, 2.0))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(&entry.source)
                                             .size(11.5)
-                                            .color(Color32::from_rgb(199, 210, 254)),
+                                            .color(BADGE_SOURCE_FG),
                                     );
                                 });
 
                             if let Some(r) = entry.rating {
                                 Frame::none()
-                                    .fill(Color32::from_rgb(120, 53, 15))
+                                    .fill(BADGE_RATING_BG)
                                     .rounding(Rounding::same(4.0))
                                     .inner_margin(Margin::symmetric(7.0, 2.0))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(format!("評分 {r}/5"))
                                                 .size(11.5)
-                                                .color(Color32::from_rgb(253, 224, 71)),
+                                                .color(BADGE_RATING_FG),
                                         );
                                     });
                             }
 
                             if let Some(ref pinfo) = entry.patch_info {
                                 if !pinfo.patch_status.is_empty() {
-                                    let p_col = match pinfo.patch_status.as_str() {
-                                        "不需補丁" => Color32::from_rgb(74, 222, 128),
-                                        "官方補丁" => Color32::from_rgb(96, 165, 250),
-                                        "社群補丁（未驗證）" => Color32::from_rgb(251, 191, 36),
-                                        "需要補丁（無可靠來源）" => Color32::from_rgb(248, 113, 113),
-                                        _ => TEXT_MUTED,
-                                    };
+                                    let p_col = patch_status_color(&pinfo.patch_status);
                                     Frame::none()
-                                        .fill(Color32::from_rgb(26, 35, 47))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 63, 84)))
+                                        .fill(BADGE_PATCH_BG)
+                                        .stroke(Stroke::new(1.0, BADGE_PATCH_BORDER))
                                         .rounding(Rounding::same(4.0))
                                         .inner_margin(Margin::symmetric(7.0, 2.0))
                                         .show(ui, |ui| {
@@ -572,13 +566,7 @@ impl CheatGuiApp {
                                 } else {
                                     pinfo.patch_status.as_str()
                                 };
-                                let badge_color = match status_label {
-                                    "不需補丁" => Color32::from_rgb(74, 222, 128),
-                                    "官方補丁" => Color32::from_rgb(96, 165, 250),
-                                    "社群補丁（未驗證）" => Color32::from_rgb(251, 191, 36),
-                                    "需要補丁（無可靠來源）" => Color32::from_rgb(248, 113, 113),
-                                    _ => TEXT_MUTED,
-                                };
+                                let badge_color = patch_status_color(status_label);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(status_label)
@@ -628,15 +616,15 @@ impl CheatGuiApp {
                     if let Some(bp) = broken_path {
                         ui.add_space(10.0);
                         Frame::none()
-                            .fill(Color32::from_rgb(48, 34, 18))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(180, 83, 9)))
+                            .fill(BADGE_PATCH_WARN_BG)
+                            .stroke(Stroke::new(1.0_f32, BADGE_PATCH_WARN_BORDER))
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::same(12.0))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("安裝路徑不存在：{bp}"))
                                         .size(12.0)
-                                        .color(Color32::from_rgb(251, 191, 36)),
+                                        .color(BADGE_PATCH_WARN_FG),
                                 );
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {

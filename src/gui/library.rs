@@ -231,6 +231,8 @@ impl CheatGuiApp {
                 self.pending_dirty_action = None;
                 self.sync_detail_open = false;
                 self.health_modal_open = false;
+                self.orphan_cover_scan = None;
+                self.orphan_cover_confirm = false;
                 self.import_preview_state = None;
                 self.metadata_backup_modal_open = false;
                 self.metadata_backups_cache = None;
@@ -299,180 +301,6 @@ impl CheatGuiApp {
         }
     }
 
-    fn render_header_action_buttons(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        left_to_right: bool,
-    ) {
-        let btn_h = if left_to_right { 26.0 } else { 28.0 };
-        let order: &[u8] = if left_to_right {
-            &[6, 5, 4, 3, 2, 1, 0]
-        } else {
-            &[0, 1, 2, 3, 4, 5, 6]
-        };
-        for &slot in order {
-            match slot {
-                0 => {
-                    let rescan_label = if self.is_scanning {
-                        "掃描中..."
-                    } else if self.selected_library_filter.is_some() {
-                        "重掃此庫"
-                    } else {
-                        "重掃"
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.is_scanning,
-                            egui::Button::new(rescan_label).min_size(Vec2::new(0.0, btn_h)),
-                        )
-                        .on_hover_text("重新掃描遊戲庫資料夾並匯入整理清單")
-                        .clicked()
-                    {
-                        let target = self.selected_library_filter.clone();
-                        self.start_async_rescan(ctx, target);
-                    }
-                }
-                1 => {
-                    // Sync Status Pill (#12)
-                    let (sync_pill_txt, sync_pill_col, sync_warn_cnt) =
-                        if let Some(ref st) = self.sync_status {
-                            let warn_cnt = st.warnings.len();
-                            let base = format!(
-                                "{} · {} 款",
-                                format_sync_hm(st.last_export_ts),
-                                st.exported_count
-                            );
-                            if warn_cnt > 0 {
-                                (
-                                    format!("{base} · {warn_cnt} 警示"),
-                                    Color32::from_rgb(251, 191, 36),
-                                    warn_cnt,
-                                )
-                            } else {
-                                (base, TEXT_MUTED, 0)
-                            }
-                        } else {
-                            ("尚未同步".to_string(), TEXT_MUTED, 0)
-                        };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(sync_pill_txt).size(11.0).color(sync_pill_col),
-                            )
-                            .fill(BG_CARD)
-                            .stroke(Stroke::new(
-                                1.0,
-                                if sync_warn_cnt > 0 {
-                                    Color32::from_rgb(180, 120, 24)
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
-                            .rounding(Rounding::same(5.0))
-                            .min_size(Vec2::new(0.0, (btn_h - 2.0).max(24.0))),
-                        )
-                        .on_hover_text("檢視同步狀態與警示明細")
-                        .clicked()
-                    {
-                        self.sync_detail_open = true;
-                    }
-                }
-                2 => {
-                    if ui
-                        .add(egui::Button::new("同步雲端").min_size(Vec2::new(0.0, btn_h)))
-                        .on_hover_text("匯出本地已購買清單至 sync/ 並更新狀態")
-                        .clicked()
-                    {
-                        let tx = self.bg_tx.clone();
-                        let repaint_ctx = ctx.clone();
-                        let meta_snapshot = self.metadata.clone();
-                        let loaded_ok = !self.metadata_load_blocked;
-                        if self.metadata_load_blocked {
-                            self.status_toast =
-                                "啟動時讀取 game_metadata.json 失敗，已鎖定雲端匯出".to_string();
-                        } else {
-                            self.status_toast = "正在背景同步雲端清單...".to_string();
-                        }
-                        thread::spawn(move || {
-                            let result = export_owned_catalog_safe(&meta_snapshot, loaded_ok)
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(BgEvent::CloudExportFinished {
-                                result,
-                                open_folder: loaded_ok,
-                            });
-                            repaint_ctx.request_repaint();
-                        });
-                    }
-                }
-                3 => {
-                    if ui
-                        .add(egui::Button::new("資料庫").min_size(Vec2::new(0.0, btn_h)))
-                        .on_hover_text("管理多個遊戲資料庫根目錄")
-                        .clicked()
-                    {
-                        self.library_modal_open = true;
-                    }
-                }
-                4 => {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("+ 加入").color(Color32::WHITE))
-                                .fill(ACCENT_BLUE)
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(0.0, btn_h)),
-                        )
-                        .on_hover_text("手動加入單一獨立遊戲資料夾")
-                        .clicked()
-                    {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("選擇要加入的單獨遊戲資料夾")
-                            .pick_folder()
-                        {
-                            let added = add_extra_game_folder(&dir);
-                            self.start_async_rescan(ctx, None);
-                            if added {
-                                self.status_toast =
-                                    format!("已加入單獨遊戲資料夾: {}", dir.display());
-                            } else {
-                                self.status_toast =
-                                    format!("此資料夾已在清單中: {}", dir.display());
-                            }
-                        }
-                    }
-                }
-                5 => {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("隨機抽選").color(TEXT_MAIN))
-                                .min_size(Vec2::new(0.0, btn_h)),
-                        )
-                        .on_hover_text("從「已安裝」且未標記「已遊玩」的遊戲中隨機抽選")
-                        .clicked()
-                    {
-                        self.roll_lucky_game(None);
-                    }
-                }
-                _ => {
-                    let (view_lbl, next_mode) = match self.view_mode {
-                        LibraryViewMode::SteamDualPane => ("封面牆", LibraryViewMode::CoverGallery),
-                        LibraryViewMode::CoverGallery => ("雙欄", LibraryViewMode::SteamDualPane),
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(view_lbl).color(TEXT_MAIN))
-                                .min_size(Vec2::new(0.0, btn_h)),
-                        )
-                        .on_hover_text("切換雙欄工作區 / 16:10 封面牆")
-                        .clicked()
-                    {
-                        self.view_mode = next_mode;
-                    }
-                }
-            }
-        }
-    }
-
     pub(super) fn render_library_header(&mut self, ctx: &egui::Context) {
         self.ensure_gallery_cache();
         let shown_cnt = self.cached_filtered_indices.len();
@@ -518,98 +346,199 @@ impl CheatGuiApp {
                 }
 
                 // Row 1: Title + Responsive Search + View Mode Toggle + Primary Actions
-                let header_w = ui.available_width();
-                let compact_header = header_w < 960.0;
-                if compact_header {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = 28.0;
-                        ui.label(
-                            RichText::new("遊戲庫與修改器")
-                                .size(18.0)
-                                .strong()
-                                .color(STEAM_BLUE),
-                        );
-                        ui.add_space(6.0);
-                        let count_txt = if shown_cnt == total_cnt {
-                            format!("{total_cnt} 款")
-                        } else {
-                            format!("{shown_cnt} / {total_cnt} 款")
-                        };
-                        let search_w = (ui.available_width() - 108.0).clamp(160.0, 420.0);
-                        let search_resp = ui.add_sized(
-                            [search_w, 28.0],
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .hint_text("搜尋名稱、RJ/RA/Steam、#標籤...")
-                                .vertical_align(Align::Center),
-                        );
-                        if self.search_focus_requested {
-                            search_resp.request_focus();
-                            self.search_focus_requested = false;
-                        }
-                        if !self.search_query.is_empty()
-                            && ui
-                                .add(egui::Button::new("×").min_size(Vec2::new(26.0, 28.0)))
-                                .on_hover_text("清除搜尋關鍵字 (Esc)")
-                                .clicked()
-                        {
-                            self.search_query.clear();
-                        }
-                        ui.label(RichText::new(count_txt).size(12.0).color(if filters_active {
-                            STEAM_BLUE
-                        } else {
-                            TEXT_MUTED
-                        }));
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().interact_size.y = 26.0;
-                        self.render_header_action_buttons(ui, ctx, true);
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = 28.0;
-                        ui.label(
-                            RichText::new("遊戲庫與修改器")
-                                .size(18.0)
-                                .strong()
-                                .color(STEAM_BLUE),
-                        );
-                        ui.add_space(6.0);
-                        let search_w = (ui.available_width() - 720.0).clamp(140.0, 290.0);
-                        let search_resp = ui.add_sized(
-                            [search_w, 28.0],
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .hint_text("搜尋名稱、RJ/RA/Steam、#標籤...")
-                                .vertical_align(Align::Center),
-                        );
-                        if self.search_focus_requested {
-                            search_resp.request_focus();
-                            self.search_focus_requested = false;
-                        }
-                        if !self.search_query.is_empty()
-                            && ui
-                                .add(egui::Button::new("×").min_size(Vec2::new(26.0, 28.0)))
-                                .on_hover_text("清除搜尋關鍵字 (Esc)")
-                                .clicked()
-                        {
-                            self.search_query.clear();
-                        }
-                        let count_txt = if shown_cnt == total_cnt {
-                            format!("{total_cnt} 款")
-                        } else {
-                            format!("{shown_cnt} / {total_cnt} 款")
-                        };
-                        ui.label(RichText::new(count_txt).size(12.0).color(if filters_active {
-                            STEAM_BLUE
-                        } else {
-                            TEXT_MUTED
-                        }));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.label(
+                        RichText::new("遊戲庫與修改器")
+                            .size(18.0)
+                            .strong()
+                            .color(STEAM_BLUE),
+                    );
+                    ui.add_space(6.0);
+                    let search_w = (ui.available_width() - 690.0).clamp(140.0, 290.0);
+                    let search_resp = ui.add_sized(
+                        [search_w, 28.0],
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("搜尋名稱、RJ/RA/Steam、#標籤...")
+                            .vertical_align(Align::Center),
+                    );
+                    if self.search_focus_requested {
+                        search_resp.request_focus();
+                        self.search_focus_requested = false;
+                    }
+                    if !self.search_query.is_empty()
+                        && ui
+                            .add(egui::Button::new("×").min_size(Vec2::new(26.0, 28.0)))
+                            .on_hover_text("清除搜尋關鍵字 (Esc)")
+                            .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                    let count_txt = if shown_cnt == total_cnt {
+                        format!("{total_cnt} 款")
+                    } else {
+                        format!("{shown_cnt} / {total_cnt} 款")
+                    };
+                    ui.label(RichText::new(count_txt).size(12.0).color(if filters_active {
+                        STEAM_BLUE
+                    } else {
+                        TEXT_MUTED
+                    }));
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.render_header_action_buttons(ui, ctx, false);
-                        });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let rescan_label = if self.is_scanning {
+                            "掃描中..."
+                        } else if self.selected_library_filter.is_some() {
+                            "重掃此庫"
+                        } else {
+                            "重掃"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.is_scanning,
+                                egui::Button::new(rescan_label).min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("重新掃描遊戲庫資料夾並匯入整理清單")
+                            .clicked()
+                        {
+                            let target = self.selected_library_filter.clone();
+                            self.start_async_rescan(ctx, target);
+                        }
+
+                        // Sync Status Pill (#12)
+                        let (sync_pill_txt, sync_pill_col, sync_warn_cnt) =
+                            if let Some(ref st) = self.sync_status {
+                                let warn_cnt = st.warnings.len();
+                                let base = format!(
+                                    "{} · {} 款",
+                                    format_sync_hm(st.last_export_ts),
+                                    st.exported_count
+                                );
+                                if warn_cnt > 0 {
+                                    (
+                                        format!("{base} · {warn_cnt} 警示"),
+                                        Color32::from_rgb(251, 191, 36),
+                                        warn_cnt,
+                                    )
+                                } else {
+                                    (base, TEXT_MUTED, 0)
+                                }
+                            } else {
+                                ("尚未同步".to_string(), TEXT_MUTED, 0)
+                            };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(sync_pill_txt).size(11.0).color(sync_pill_col),
+                                )
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if sync_warn_cnt > 0 {
+                                        Color32::from_rgb(180, 120, 24)
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_text("檢視同步狀態與警示明細")
+                            .clicked()
+                        {
+                            self.sync_detail_open = true;
+                        }
+
+                        if ui
+                            .add(egui::Button::new("同步雲端").min_size(Vec2::new(0.0, 28.0)))
+                            .on_hover_text("匯出本地已購買清單至 sync/ 並更新狀態")
+                            .clicked()
+                        {
+                            let tx = self.bg_tx.clone();
+                            let repaint_ctx = ctx.clone();
+                            let meta_snapshot = self.metadata.clone();
+                            let loaded_ok = !self.metadata_load_blocked;
+                            if self.metadata_load_blocked {
+                                self.status_toast =
+                                    "啟動時讀取 game_metadata.json 失敗，已鎖定雲端匯出"
+                                        .to_string();
+                            } else {
+                                self.status_toast = "正在背景同步雲端清單...".to_string();
+                            }
+                            thread::spawn(move || {
+                                let result = export_owned_catalog_safe(&meta_snapshot, loaded_ok)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(BgEvent::CloudExportFinished {
+                                    result,
+                                    open_folder: loaded_ok,
+                                });
+                                repaint_ctx.request_repaint();
+                            });
+                        }
+                        if ui
+                            .add(egui::Button::new("資料庫").min_size(Vec2::new(0.0, 28.0)))
+                            .on_hover_text("管理多個遊戲資料庫根目錄")
+                            .clicked()
+                        {
+                            self.library_modal_open = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("+ 加入").color(Color32::WHITE))
+                                    .fill(ACCENT_BLUE)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("手動加入單一獨立遊戲資料夾")
+                            .clicked()
+                        {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("選擇要加入的單獨遊戲資料夾")
+                                .pick_folder()
+                            {
+                                let added = add_extra_game_folder(&dir);
+                                self.start_async_rescan(ctx, None);
+                                if added {
+                                    self.status_toast =
+                                        format!("已加入單獨遊戲資料夾: {}", dir.display());
+                                } else {
+                                    self.status_toast =
+                                        format!("此資料夾已在清單中: {}", dir.display());
+                                }
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("隨機抽選").color(TEXT_MAIN))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("從「已安裝」且未標記「已遊玩」的遊戲中隨機抽選")
+                            .clicked()
+                        {
+                            self.roll_lucky_game(None);
+                        }
+
+                        // View Mode Switcher
+                        let (view_lbl, next_mode) = match self.view_mode {
+                            LibraryViewMode::SteamDualPane => {
+                                ("封面牆", LibraryViewMode::CoverGallery)
+                            }
+                            LibraryViewMode::CoverGallery => {
+                                ("雙欄", LibraryViewMode::SteamDualPane)
+                            }
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(view_lbl).color(TEXT_MAIN))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("切換雙欄工作區 / 16:10 封面牆")
+                            .clicked()
+                        {
+                            self.view_mode = next_mode;
+                        }
                     });
-                }
+                });
 
                 // Row 2 (#2): ONLY 3 common filters + toggles for Advanced & Tags + Undo/Reset
                 ui.add_space(6.0);
@@ -1370,6 +1299,10 @@ impl CheatGuiApp {
                 *pending_action = Some(SidebarAction::Launch(key.clone()));
                 ui.close_menu();
             }
+            if ui.button("以 Locale Emulator 啟動").clicked() {
+                *pending_action = Some(SidebarAction::LaunchWithLe(key.clone()));
+                ui.close_menu();
+            }
             if ui.button("開啟遊戲資料夾").clicked() {
                 *pending_action = Some(SidebarAction::OpenFolder(key.clone()));
                 ui.close_menu();
@@ -1468,6 +1401,7 @@ impl CheatGuiApp {
             }
             SidebarAction::OpenCheat(k) => self.open_game_detail_by_key(&k),
             SidebarAction::Launch(k) => self.launch_game_at(&k),
+            SidebarAction::LaunchWithLe(k) => self.launch_game_with_le(&k),
             SidebarAction::OpenFolder(k) => self.open_game_folder_for_entry(&k),
             SidebarAction::OpenStore(k) => self.trigger_open_store(&k),
             SidebarAction::PickExe(k) => {
@@ -1891,7 +1825,6 @@ impl CheatGuiApp {
                 ui.add_space(10.0);
 
                 // Sub-Navigation Tabs (clean plain labels, #5)
-                let tab_bar_w = ui.available_width();
                 Frame::none()
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 70)))
@@ -1981,21 +1914,19 @@ impl CheatGuiApp {
                                             self.detail_tab = tab;
                                         }
                                     }
-                                    if tab_bar_w >= 500.0 {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            Frame::none()
-                                                .fill(BG_CARD)
-                                                .rounding(Rounding::same(6.0))
-                                                .inner_margin(Margin::symmetric(8.0, 4.0))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(&game.engine_label)
-                                                            .size(11.5)
-                                                            .color(STEAM_BLUE),
-                                                    );
-                                                });
-                                        });
-                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        Frame::none()
+                                            .fill(BG_CARD)
+                                            .rounding(Rounding::same(6.0))
+                                            .inner_margin(Margin::symmetric(8.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&game.engine_label)
+                                                        .size(11.5)
+                                                        .color(STEAM_BLUE),
+                                                );
+                                            });
+                                    });
                                 }
                             } else {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
