@@ -13,8 +13,10 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::backup::{app_root, atomic_write};
 use crate::error::{CheatError, CheatResult};
@@ -25,8 +27,51 @@ use crate::metadata::{
 
 pub const OWNED_CSV_FILE: &str = "cheat-owned-games.csv";
 pub const OWNED_MD_FILE: &str = "cheat-owned-games.md";
+pub const SYNC_STATUS_FILE: &str = "sync_status.json";
 pub const OWNED_CSV_HEADER: &str =
     "canonical_id,dlsite_id,steam_appid,ra_id,title,store,release_date,dlsite_url";
+
+/// Persistent summary written to `sync/sync_status.json` after each successful owned-catalog export.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncStatusSummary {
+    #[serde(default)]
+    pub last_export_ts: u64,
+    #[serde(default)]
+    pub exported_count: usize,
+    #[serde(default)]
+    pub dlsite_count: usize,
+    #[serde(default)]
+    pub steam_count: usize,
+    #[serde(default)]
+    pub ra_count: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub csv_path: String,
+}
+
+/// Path to `<app_root>/sync/sync_status.json`.
+pub fn sync_status_path() -> PathBuf {
+    sync_dir().join(SYNC_STATUS_FILE)
+}
+
+/// Load a previously persisted [`SyncStatusSummary`] from an explicit file path.
+pub fn load_sync_status_from(path: &Path) -> Option<SyncStatusSummary> {
+    let txt = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SyncStatusSummary>(&txt).ok()
+}
+
+/// Load the latest persisted [`SyncStatusSummary`] from `sync/sync_status.json`.
+#[allow(dead_code)]
+pub fn load_sync_status() -> Option<SyncStatusSummary> {
+    load_sync_status_from(&sync_status_path())
+}
+
+fn save_sync_status_to(summary: &SyncStatusSummary, target_dir: &Path) -> CheatResult<()> {
+    let path = target_dir.join(SYNC_STATUS_FILE);
+    let txt = serde_json::to_string_pretty(summary)?;
+    atomic_write(&path, txt.as_bytes())
+}
 
 /// Return `<app_root>/sync`, the shared exchange directory with Cloud Agent workflows.
 pub fn sync_dir() -> PathBuf {
@@ -545,7 +590,7 @@ fn render_owned_md(
     let mut out = String::new();
     out.push_str("# Cheat 本地已購買遊戲清單\n\n");
     out.push_str(
-        "本檔案由 `hgame_cheat.exe` 單向匯出，供雲端 Agent「已購買」彙整與每日推薦去重使用。\n",
+        "本檔案由 `hgame_manager.exe` 單向匯出，供雲端 Agent「已購買」彙整與每日推薦去重使用。\n",
     );
     out.push_str("不包含獨立資料夾欄、執行檔路徑、遊玩紀錄或自訂混合標籤（口味分析請只讀取 DLsite 官方標籤）。\n\n");
     out.push_str(&format!(
@@ -694,6 +739,20 @@ pub fn export_owned_catalog_to(meta: &MetadataMap, target_dir: &Path) -> CheatRe
     // CSV is the authoritative machine-readable contract; write it first.
     let csv_changed = write_if_changed(&csv_path, csv_content.as_bytes())?;
     let md_changed = write_if_changed(&md_path, md_content.as_bytes())?;
+
+    let status = SyncStatusSummary {
+        last_export_ts: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        exported_count: rows.len(),
+        dlsite_count,
+        steam_count,
+        ra_count,
+        warnings: warnings.clone(),
+        csv_path: csv_path.to_string_lossy().into_owned(),
+    };
+    save_sync_status_to(&status, target_dir)?;
 
     Ok(ExportReport {
         exported_count: rows.len(),
@@ -958,7 +1017,7 @@ impl CloudPatchIndex {
             }
         }
 
-        // Fallback/supplement from curated `game_catalog-*.csv` / `.md` without ever overriding
+        // Fallback/supplement from curated `game_catalog*.csv` / `.md` without ever overriding
         // `steam-adult-patch-list.*` status, URLs, or notes.
         let mut loaded_curated_csv = false;
         let mut loaded_curated_md = false;
@@ -1496,7 +1555,7 @@ fn find_curated_catalog_file(dir: &Path, default_name: &str, ext: &str) -> Optio
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if fname.starts_with("game_catalog-") && fname.to_ascii_lowercase().ends_with(&suffix) {
+        if fname.starts_with("game_catalog") && fname.to_ascii_lowercase().ends_with(&suffix) {
             matches.push((fname.to_string(), p));
         }
     }
@@ -1524,7 +1583,7 @@ mod tests {
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "hgame_cheat_cloud_sync_{tag}_{}",
+            "hgame_manager_cloud_sync_{tag}_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&p);
@@ -1603,7 +1662,7 @@ mod tests {
             "secret_folder_a".to_string(),
             GameMeta {
                 display_name: "Alpha, \"Game\"".to_string(),
-                rj: "RJ00001003".to_string(),
+                rj: "RJ00001002".to_string(),
                 ra: "RA00001001".to_string(),
                 source: "072".to_string(),
                 tags: vec!["巨乳".to_string(), "已遊玩".to_string()],
@@ -1615,7 +1674,7 @@ mod tests {
             "secret_folder_b".to_string(),
             GameMeta {
                 display_name: "Beta Game".to_string(),
-                rj: "RJ00001002".to_string(),
+                rj: "RJ00001003".to_string(),
                 ra: "RA00001001".to_string(),
                 source: "072".to_string(),
                 tags: vec!["RPG".to_string()],
@@ -1659,9 +1718,9 @@ mod tests {
         assert!(!csv_txt.contains("private_local_only"));
         assert!(rows[1][0].starts_with("local:"));
         assert_eq!(rows[2][1], "RJ00001002");
-        assert_eq!(rows[2][6], ""); // Invalid "TBA" cleared per spec
+        assert_eq!(rows[2][4], "Alpha, \"Game\"");
         assert_eq!(rows[3][1], "RJ00001003");
-        assert_eq!(rows[3][4], "Alpha, \"Game\"");
+        assert_eq!(rows[3][6], ""); // Invalid "TBA" cleared per spec
 
         let r2 = export_owned_catalog_to(&meta, &dir).expect("second export");
         assert!(!r2.changed);
@@ -2206,5 +2265,47 @@ Steam購買,待判定範例,,9998881,https://store.steampowered.com/app/9998881/
         assert!(dup.patch_urls.is_empty());
 
         let _ = fs::remove_dir_all(&root_d);
+    }
+
+    #[test]
+    fn sync_status_persists_on_success_and_stays_unchanged_on_blocked_export() {
+        let dir = temp_test_dir("sync_status");
+        let status_path = dir.join(SYNC_STATUS_FILE);
+        assert!(load_sync_status_from(&status_path).is_none());
+
+        let mut meta = MetadataMap::new();
+        meta.insert(
+            "dlsite:RJ00001002".to_string(),
+            GameMeta {
+                display_name: "Test Game".to_string(),
+                rj: "RJ00001002".to_string(),
+                ra: "RA00001001".to_string(),
+                steam_id: "3571750".to_string(),
+                source: "Steam".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let report = export_owned_catalog_safe_to(&meta, true, &dir).expect("export");
+        let loaded = load_sync_status_from(&status_path).expect("sync_status.json written");
+        assert!(loaded.last_export_ts > 0);
+        assert_eq!(loaded.exported_count, report.exported_count);
+        assert_eq!(loaded.dlsite_count, 1);
+        assert_eq!(loaded.steam_count, 1);
+        assert_eq!(loaded.ra_count, 1);
+        assert_eq!(loaded.warnings, report.warnings);
+        assert_eq!(loaded.csv_path, report.csv_path.to_string_lossy());
+
+        // Blocked export (metadata_loaded_ok = false) must NOT overwrite sync_status.json
+        let blocked = export_owned_catalog_safe_to(&MetadataMap::new(), false, &dir);
+        assert!(blocked.is_err());
+        let after_blocked = load_sync_status_from(&status_path).expect("status preserved");
+        assert_eq!(after_blocked, loaded);
+
+        // Corrupt sync_status.json returns None gracefully
+        fs::write(&status_path, b"{bad json").unwrap();
+        assert!(load_sync_status_from(&status_path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

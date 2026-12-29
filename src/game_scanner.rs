@@ -1,4 +1,4 @@
-//! Automatic Game Library Scanner & Engine Detector.
+//! Automatic Game Library Scanner & Engine Detector for local game libraries.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
@@ -20,6 +20,29 @@ use crate::live_hook::{
 use crate::metadata::normalize_path_key;
 use crate::save_sol::find_lostlife_sol_files;
 use crate::save_unity_prefs::parse_unity_app_info;
+
+/// User-saved filter preset (smart collection) stored inside `cheat_config.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedFilterPreset {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub install_filter: String,
+    #[serde(default)]
+    pub source_filter: String,
+    #[serde(default)]
+    pub collection_filter: String,
+    #[serde(default)]
+    pub rating_filter: String,
+    #[serde(default)]
+    pub played_filter: String,
+    #[serde(default)]
+    pub engine_filter: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub search_query: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CheatConfig {
@@ -45,6 +68,8 @@ struct CheatConfig {
         alias = "curated_catalog_md_path"
     )]
     catalog_md_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    filter_presets: Vec<SavedFilterPreset>,
 }
 
 #[allow(dead_code)]
@@ -75,6 +100,18 @@ pub fn save_sort_pref(sort_by: &str, sort_asc: bool) {
     let mut cfg = load_config();
     cfg.sort_by = sort_by.to_string();
     cfg.sort_asc = Some(sort_asc);
+    write_config(&cfg);
+}
+
+#[allow(dead_code)]
+pub fn load_filter_presets() -> Vec<SavedFilterPreset> {
+    load_config().filter_presets
+}
+
+#[allow(dead_code)]
+pub fn save_filter_presets(presets: &[SavedFilterPreset]) {
+    let mut cfg = load_config();
+    cfg.filter_presets = presets.to_vec();
     write_config(&cfg);
 }
 
@@ -114,8 +151,10 @@ fn find_default_hgame_root_from(cfg: &CheatConfig) -> PathBuf {
         }
     }
     let candidates = [
-        PathBuf::from(r"D:\Games"),
-        PathBuf::from(r"E:\Games"),
+        PathBuf::from(r"D:\My Drive\HGame"),
+        PathBuf::from(r"E:\My Drive\HGame"),
+        PathBuf::from(r"D:\HGame"),
+        PathBuf::from(r"E:\HGame"),
         app_root()
             .parent()
             .map(Path::to_path_buf)
@@ -1905,7 +1944,7 @@ mod tests {
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "hgame_cheat_scan_test_{tag}_{}_{}",
+            "hgame_manager_scan_test_{tag}_{}_{}",
             std::process::id(),
             system_time_to_unix(SystemTime::now())
         ));
@@ -2016,12 +2055,12 @@ mod tests {
         let json_cfg = r#"{
           "library_roots": ["C:/Games"],
           "extra_game_folders": ["D:/Extra/G1"],
-          "catalog_csv_path": "D:/Games/game_catalog.csv",
-          "catalog_md_path": "D:/Games/game_catalog.md"
+          "catalog_csv_path": "C:/Demo/Catalog/game_catalog.csv",
+          "catalog_md_path": "C:/Demo/Catalog/game_catalog.md"
         }"#;
         let parsed: CheatConfig = serde_json::from_str(json_cfg).expect("parse CheatConfig");
-        assert_eq!(parsed.catalog_csv_path, "D:/Games/game_catalog.csv");
-        assert_eq!(parsed.catalog_md_path, "D:/Games/game_catalog.md");
+        assert_eq!(parsed.catalog_csv_path, "C:/Demo/Catalog/game_catalog.csv");
+        assert_eq!(parsed.catalog_md_path, "C:/Demo/Catalog/game_catalog.md");
 
         // Also verify alias deserialization (`curated_catalog_csv_path` / `curated_catalog_md_path`)
         let alias_cfg = r#"{
@@ -2066,5 +2105,49 @@ mod tests {
         assert!(!scanned_inside[0].is_extra);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_filter_presets_backward_compat_and_roundtrip() {
+        // Legacy cheat_config.json without filter_presets loads seamlessly
+        let legacy_json = r#"{
+          "library_roots": ["C:/Games"],
+          "sort_by": "name",
+          "sort_asc": true
+        }"#;
+        let legacy_cfg: CheatConfig = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert!(legacy_cfg.filter_presets.is_empty());
+
+        // Empty filter_presets is omitted on serialization
+        let serialized_legacy = serde_json::to_string(&legacy_cfg).expect("serialize legacy");
+        assert!(!serialized_legacy.contains("filter_presets"));
+
+        // Populated preset round-trips cleanly
+        let preset = SavedFilterPreset {
+            name: "已安裝高分 RPG".to_string(),
+            install_filter: "installed".to_string(),
+            source_filter: "DLsite".to_string(),
+            collection_filter: "精選".to_string(),
+            rating_filter: "4+".to_string(),
+            played_filter: "played".to_string(),
+            engine_filter: "RMMZ".to_string(),
+            tags: vec!["RPG".to_string(), "純愛".to_string()],
+            search_query: "勇者".to_string(),
+        };
+        let cfg = CheatConfig {
+            filter_presets: vec![preset.clone()],
+            ..legacy_cfg
+        };
+        let encoded = serde_json::to_string_pretty(&cfg).expect("serialize preset");
+        let decoded: CheatConfig = serde_json::from_str(&encoded).expect("deserialize preset");
+        assert_eq!(decoded.filter_presets, vec![preset]);
+
+        // Partial preset JSON fills missing fields via serde(default)
+        let partial_json = r#"{"filter_presets":[{"name":"快速檢視"}]}"#;
+        let partial: CheatConfig = serde_json::from_str(partial_json).expect("parse partial");
+        assert_eq!(partial.filter_presets.len(), 1);
+        assert_eq!(partial.filter_presets[0].name, "快速檢視");
+        assert!(partial.filter_presets[0].tags.is_empty());
+        assert!(partial.filter_presets[0].search_query.is_empty());
     }
 }

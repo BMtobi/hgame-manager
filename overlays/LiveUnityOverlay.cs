@@ -1,13 +1,13 @@
-// MTool Unity Mono Live Overlay (BepInEx 5 Plugin)
+// Live Unity Mono Overlay (BepInEx 5 Plugin)
 //
 // Build (against target game's BepInEx/core/BepInEx.dll & UnityEngine modules):
-//   csc /target:library /out:MToolUnityOverlay.dll /r:BepInEx.dll /r:UnityEngine.dll /r:UnityEngine.CoreModule.dll /r:UnityEngine.IMGUIModule.dll /r:UnityEngine.InputLegacyModule.dll MToolUnityOverlay.cs
+//   csc /target:library /out:LiveUnityOverlay.dll /r:BepInEx.dll /r:UnityEngine.dll /r:UnityEngine.CoreModule.dll /r:UnityEngine.IMGUIModule.dll /r:UnityEngine.InputLegacyModule.dll LiveUnityOverlay.cs
 //
 // Features:
 // - F10 or Ctrl+M toggles compact in-game overlay
 // - Time.timeScale speedhack (0.5x / 1x / 2x / 3x / 5x) without unpausing paused menus
 // - PlayerPrefs.Save() trigger
-// - Atomic file bridge (.mtool_live_state.json / .mtool_live_cmd_*.json)
+// - Atomic file bridge (.live_state.json / .live_cmd_*.json)
 
 using System;
 using System.IO;
@@ -16,10 +16,10 @@ using BepInEx;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
-namespace MToolUnityOverlay
+namespace LiveUnityOverlay
 {
-    [BepInPlugin("com.mtool.unity.overlay", "MTool Unity Overlay", "1.0.0")]
-    public class MToolUnityOverlayPlugin : BaseUnityPlugin
+    [BepInPlugin("com.hgamecheat.unity.overlay", "Live Unity Overlay", "1.0.0")]
+    public class LiveUnityOverlayPlugin : BaseUnityPlugin
     {
         private static readonly float[] Speeds = { 0.5f, 1.0f, 2.0f, 3.0f, 5.0f };
         private static readonly string[] SpeedLabels = { "0.5x", "1x", "2x", "3x", "5x" };
@@ -37,8 +37,8 @@ namespace MToolUnityOverlay
         private void Awake()
         {
             _gameRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-            _stateFile = Path.Combine(_gameRoot, ".mtool_live_state.json");
-            _stateTmpFile = Path.Combine(_gameRoot, ".mtool_live_state.json.tmp");
+            _stateFile = Path.Combine(_gameRoot, ".live_state.json");
+            _stateTmpFile = Path.Combine(_gameRoot, ".live_state.json.tmp");
         }
 
         private void Update()
@@ -82,7 +82,7 @@ namespace MToolUnityOverlay
         {
             try
             {
-                string[] files = Directory.GetFiles(_gameRoot, ".mtool_live_cmd_*.json");
+                string[] files = Directory.GetFiles(_gameRoot, ".live_cmd_*.json");
                 Array.Sort(files, StringComparer.Ordinal);
                 foreach (string f in files)
                 {
@@ -188,7 +188,7 @@ namespace MToolUnityOverlay
         private void OnGUI()
         {
             if (!_showUi) return;
-            _winRect = GUI.Window(77241, _winRect, DrawWindow, "MTool Unity (F10)");
+            _winRect = GUI.Window(77241, _winRect, DrawWindow, "Live Unity (F10)");
         }
 
         private void DrawWindow(int id)

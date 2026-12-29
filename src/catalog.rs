@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::backup::app_root;
 use crate::cloud_sync::{
@@ -47,7 +48,7 @@ fn find_newest_catalog_file(dir: &Path, ext: &str) -> Option<PathBuf> {
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if fname.starts_with("game_catalog-") && fname.to_ascii_lowercase().ends_with(&suffix) {
+        if fname.starts_with("game_catalog") && fname.to_ascii_lowercase().ends_with(&suffix) {
             matches.push((fname.to_string(), p));
         }
     }
@@ -2275,6 +2276,759 @@ pub fn count_by_install_status(entries: &[UnifiedGameEntry]) -> (usize, usize, u
     (entries.len(), installed, uninstalled)
 }
 
+// ---------------------------------------------------------------------------
+// #8 Library Health Check Engine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HealthIssueKind {
+    BrokenPath,
+    MissingExe,
+    DuplicateId,
+    MissingCover,
+    MissingTags,
+    UnboundEntry,
+}
+
+#[allow(dead_code)]
+impl HealthIssueKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrokenPath => "路徑失效",
+            Self::MissingExe => "缺少執行檔",
+            Self::DuplicateId => "重複識別碼",
+            Self::MissingCover => "缺少封面",
+            Self::MissingTags => "缺少標籤",
+            Self::UnboundEntry => "未綁定本地",
+        }
+    }
+
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::BrokenPath | Self::DuplicateId => 3,
+            Self::MissingExe => 2,
+            Self::UnboundEntry | Self::MissingCover | Self::MissingTags => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthIssue {
+    pub kind: HealthIssueKind,
+    pub meta_key: String,
+    pub display_name: String,
+    pub detail: String,
+}
+
+/// Inspect unified library entries and raw metadata for broken paths, missing executables,
+/// duplicate DLsite/Steam IDs, missing covers, missing tags, and unbound (uninstalled) entries.
+///
+/// Note: shared 072Project `RA` bundle codes are intentionally NOT flagged as `DuplicateId`.
+#[allow(dead_code)]
+pub fn run_health_check(entries: &[UnifiedGameEntry], metadata: &MetadataMap) -> Vec<HealthIssue> {
+    let mut issues = Vec::new();
+    let mut broken_reported: HashSet<String> = HashSet::new();
+    let mut name_by_key: HashMap<&str, &str> = HashMap::with_capacity(entries.len());
+
+    for e in entries {
+        name_by_key.insert(e.meta_key.as_str(), e.display_name.as_str());
+    }
+
+    // 1. Broken install_path recorded in metadata (catches orphaned entries too).
+    for (key, m) in metadata {
+        let raw_inst = m.install_path.trim();
+        if !raw_inst.is_empty() && !Path::new(raw_inst).is_dir() {
+            let display_name = name_by_key
+                .get(key.as_str())
+                .copied()
+                .or_else(|| {
+                    let dn = m.display_name.trim();
+                    (!dn.is_empty()).then_some(dn)
+                })
+                .unwrap_or(key.as_str())
+                .to_string();
+            broken_reported.insert(key.clone());
+            issues.push(HealthIssue {
+                kind: HealthIssueKind::BrokenPath,
+                meta_key: key.clone(),
+                display_name,
+                detail: format!("install_path 不存在：{raw_inst}"),
+            });
+        }
+    }
+
+    // 2. Per-entry checks + ID grouping for DuplicateId.
+    let mut rj_groups: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+    let mut steam_groups: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+
+    for entry in entries {
+        let rj = normalize_rj_code(&entry.rj);
+        if !rj.is_empty() {
+            rj_groups
+                .entry(rj)
+                .or_default()
+                .push((entry.meta_key.as_str(), entry.display_name.as_str()));
+        }
+        let st = normalize_steam_id(&entry.steam_id);
+        if !st.is_empty() {
+            steam_groups
+                .entry(st)
+                .or_default()
+                .push((entry.meta_key.as_str(), entry.display_name.as_str()));
+        }
+
+        match entry.install_status {
+            InstallStatus::Installed => {
+                if let Some(game) = &entry.installed {
+                    if !game.folder.is_dir() {
+                        if broken_reported.insert(entry.meta_key.clone()) {
+                            issues.push(HealthIssue {
+                                kind: HealthIssueKind::BrokenPath,
+                                meta_key: entry.meta_key.clone(),
+                                display_name: entry.display_name.clone(),
+                                detail: format!("遊戲資料夾不存在：{}", game.folder.display()),
+                            });
+                        }
+                    } else if game.exe_path.as_ref().is_none_or(|p| !p.is_file()) {
+                        let detail = match &game.exe_path {
+                            Some(p) => format!("指定的執行檔不存在：{}", p.display()),
+                            None => "未偵測到可啟動的執行檔 (.exe)".to_string(),
+                        };
+                        issues.push(HealthIssue {
+                            kind: HealthIssueKind::MissingExe,
+                            meta_key: entry.meta_key.clone(),
+                            display_name: entry.display_name.clone(),
+                            detail,
+                        });
+                    }
+                } else if broken_reported.insert(entry.meta_key.clone()) {
+                    issues.push(HealthIssue {
+                        kind: HealthIssueKind::BrokenPath,
+                        meta_key: entry.meta_key.clone(),
+                        display_name: entry.display_name.clone(),
+                        detail: "已安裝狀態缺少本地資料夾資訊".to_string(),
+                    });
+                }
+            }
+            InstallStatus::Uninstalled => {
+                issues.push(HealthIssue {
+                    kind: HealthIssueKind::UnboundEntry,
+                    meta_key: entry.meta_key.clone(),
+                    display_name: entry.display_name.clone(),
+                    detail: "尚未綁定本地安裝資料夾".to_string(),
+                });
+            }
+        }
+
+        if entry.cover_path.as_ref().is_none_or(|p| !p.is_file()) {
+            let detail = match &entry.cover_path {
+                Some(p) => format!("封面檔案遺失：{}", p.display()),
+                None => "尚未設定封面圖片".to_string(),
+            };
+            issues.push(HealthIssue {
+                kind: HealthIssueKind::MissingCover,
+                meta_key: entry.meta_key.clone(),
+                display_name: entry.display_name.clone(),
+                detail,
+            });
+        }
+
+        if entry.tags.iter().all(|t| t.trim().is_empty()) {
+            issues.push(HealthIssue {
+                kind: HealthIssueKind::MissingTags,
+                meta_key: entry.meta_key.clone(),
+                display_name: entry.display_name.clone(),
+                detail: "尚未標記任何標籤".to_string(),
+            });
+        }
+    }
+
+    for (label, groups) in [("DLsite", rj_groups), ("Steam", steam_groups)] {
+        for (id_val, members) in groups {
+            if members.len() > 1 {
+                let keys: Vec<&str> = members.iter().map(|(k, _)| *k).collect();
+                let (first_key, first_name) = members[0];
+                issues.push(HealthIssue {
+                    kind: HealthIssueKind::DuplicateId,
+                    meta_key: first_key.to_string(),
+                    display_name: first_name.to_string(),
+                    detail: format!(
+                        "{label} {id_val} 重複出現於 {} 個條目：{}",
+                        members.len(),
+                        keys.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+
+    issues.sort_by(|a, b| {
+        b.kind
+            .severity()
+            .cmp(&a.kind.severity())
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.meta_key.cmp(&b.meta_key))
+    });
+    issues
+}
+
+// ---------------------------------------------------------------------------
+// #9 Catalog Import Preview & Report
+// ---------------------------------------------------------------------------
+
+const MAX_PREVIEW_SAMPLES: usize = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSampleItem {
+    pub line_number: usize,
+    pub canonical_id: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportPreview {
+    pub total_rows: usize,
+    pub new_count: usize,
+    pub overwrite_count: usize,
+    pub conflict_count: usize,
+    pub skipped_count: usize,
+    pub parse_error_count: usize,
+    pub new_entries: Vec<ImportSampleItem>,
+    pub conflicts: Vec<ImportSampleItem>,
+    pub overwrites: Vec<ImportSampleItem>,
+    pub parse_errors: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+    pub errors: Vec<(usize, String)>,
+}
+
+/// RFC-4180 CSV parser tracking the 1-based starting line number of each non-empty row.
+fn parse_csv_with_line_numbers(input: &str) -> (Vec<(usize, Vec<String>)>, Option<usize>) {
+    let src = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    if src.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = src.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut cur_line = 1usize;
+    let mut row_start_line = 1usize;
+    let mut quote_start_line = 1usize;
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                if c == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                        field.push('\r');
+                        field.push('\n');
+                    } else {
+                        field.push('\r');
+                    }
+                    cur_line += 1;
+                } else if c == '\n' {
+                    field.push('\n');
+                    cur_line += 1;
+                } else {
+                    field.push(c);
+                }
+            }
+            continue;
+        }
+
+        match c {
+            '"' if !field_started => {
+                in_quotes = true;
+                field_started = true;
+                quote_start_line = cur_line;
+            }
+            ',' => {
+                row.push(std::mem::take(&mut field));
+                field_started = false;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    rows.push((row_start_line, std::mem::take(&mut row)));
+                } else {
+                    row.clear();
+                }
+                cur_line += 1;
+                row_start_line = cur_line;
+                field_started = false;
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                if !(row.len() == 1 && row[0].is_empty()) {
+                    rows.push((row_start_line, std::mem::take(&mut row)));
+                } else {
+                    row.clear();
+                }
+                cur_line += 1;
+                row_start_line = cur_line;
+                field_started = false;
+            }
+            _ => {
+                field.push(c);
+                field_started = true;
+            }
+        }
+    }
+
+    if field_started || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        if !(row.len() == 1 && row[0].is_empty()) {
+            rows.push((row_start_line, row));
+        }
+    }
+
+    let unclosed = in_quotes.then_some(quote_start_line);
+    (rows, unclosed)
+}
+
+pub type ParsedCatalogCsv = (Vec<(usize, CatalogRecord)>, Vec<(usize, String)>);
+
+/// Parse a curated catalog CSV while recording line-numbered parse and validation errors
+/// instead of silently discarding malformed rows.
+pub fn parse_curated_csv_with_errors(txt: &str) -> ParsedCatalogCsv {
+    let mut errors = Vec::new();
+    let (rows, unclosed_quote_line) = parse_csv_with_line_numbers(txt);
+    if let Some(ln) = unclosed_quote_line {
+        errors.push((ln, "CSV 引號未閉合".to_string()));
+    }
+    let Some(((_, header), body)) = rows.split_first() else {
+        return (Vec::new(), errors);
+    };
+
+    let col_source = find_header_col(header, &["來源", "source", "store"]);
+    let col_title = find_header_col(header, &["標題", "title", "name", "遊戲名稱", "遊戲"]);
+    let col_dlsite = find_header_col(
+        header,
+        &["dlsite編號", "dlsite_id", "rj_code", "rj", "dlsite"],
+    );
+    let col_steam = find_header_col(
+        header,
+        &["steam appid", "steam_appid", "steam_id", "appid", "steam"],
+    );
+    let col_ra = find_header_col(header, &["ra編號", "ra_id", "ra"]);
+    let col_url = find_header_col(header, &["商店連結", "store_url", "url"]);
+    let col_patch = find_header_col(
+        header,
+        &[
+            "patch分類",
+            "patch_status",
+            "patch_class",
+            "patch",
+            "結論分類",
+        ],
+    );
+    let col_date = find_header_col(header, &["發售日", "release_date", "發售日期"]);
+    let col_tags = find_header_col(header, &["tags", "標籤", "genres", "類型"]);
+
+    if col_title.is_none() && col_dlsite.is_none() && col_steam.is_none() && col_ra.is_none() {
+        errors.push((
+            1,
+            "缺少必要的標題或識別碼欄位（標題 / DLsite編號 / Steam AppID / RA編號）".to_string(),
+        ));
+        return (Vec::new(), errors);
+    }
+
+    let mut records = Vec::new();
+    for (line_no, row) in body {
+        let title = col_title
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let raw_dl = col_dlsite
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let mut dlsite_id = normalize_dlsite_id(raw_dl);
+        let mut row_has_invalid_id = false;
+        if !raw_dl.is_empty() && raw_dl != "無" && dlsite_id.is_empty() {
+            errors.push((*line_no, format!("無效的 DLsite 編號：{raw_dl}")));
+            row_has_invalid_id = true;
+        }
+
+        let raw_st = col_steam
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let mut steam_appid = normalize_steam_id(raw_st);
+        if !raw_st.is_empty() && raw_st != "無" && steam_appid.is_empty() {
+            errors.push((*line_no, format!("無效的 Steam AppID：{raw_st}")));
+            row_has_invalid_id = true;
+        }
+
+        let raw_ra = col_ra
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let mut ra_id = normalize_ra_code(raw_ra);
+        if !raw_ra.is_empty() && raw_ra != "無" && ra_id.is_empty() {
+            errors.push((*line_no, format!("無效的 RA 編號：{raw_ra}")));
+            row_has_invalid_id = true;
+        }
+
+        let mut store_urls = Vec::new();
+        if let Some(url_cell) = col_url.and_then(|i| row.get(i)) {
+            extract_ids_and_urls_from_text(
+                url_cell,
+                &mut dlsite_id,
+                &mut steam_appid,
+                &mut ra_id,
+                &mut store_urls,
+            );
+        }
+
+        let raw_date = col_date
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let release_date = normalize_release_date(raw_date);
+        if !raw_date.is_empty() && raw_date != "-" && raw_date != "無" && release_date.is_empty() {
+            errors.push((*line_no, format!("無法解析發售日：{raw_date}")));
+        }
+
+        if row_has_invalid_id {
+            continue;
+        }
+
+        if title.is_empty() && dlsite_id.is_empty() && steam_appid.is_empty() && ra_id.is_empty() {
+            errors.push((*line_no, "缺少標題與有效識別碼，已略過".to_string()));
+            continue;
+        }
+
+        if !dlsite_id.is_empty() {
+            push_store_url(
+                &mut store_urls,
+                format!("DLsite ({dlsite_id})"),
+                dlsite_url_from_id(&dlsite_id),
+            );
+        }
+        if !steam_appid.is_empty() {
+            push_store_url(
+                &mut store_urls,
+                format!("Steam ({steam_appid})"),
+                format!("https://store.steampowered.com/app/{steam_appid}/"),
+            );
+        }
+        if !ra_id.is_empty() {
+            push_store_url(
+                &mut store_urls,
+                format!("072Project ({ra_id})"),
+                format!("https://072project.com/r18/tw/shop/{ra_id}"),
+            );
+        }
+
+        let raw_source = col_source
+            .and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let source = map_catalog_source(raw_source, &dlsite_id, &steam_appid, &ra_id);
+
+        let raw_patch = col_patch
+            .and_then(|i| row.get(i))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let (patch_status, needs_patch) = if raw_patch.is_empty() {
+            (String::new(), false)
+        } else {
+            map_patch_status(raw_patch)
+        };
+
+        let local_tags = col_tags
+            .and_then(|i| row.get(i))
+            .map(|raw| {
+                let split = raw
+                    .split([',', ';', '、', '/', '|'])
+                    .map(|s| s.trim().to_string());
+                normalize_tags(split)
+                    .into_iter()
+                    .filter(|t| !is_raw_patch_code_or_status(t))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let canonical_id = compute_canonical_id(&dlsite_id, &steam_appid, &ra_id, &title);
+        records.push((
+            *line_no,
+            CatalogRecord {
+                canonical_id,
+                source,
+                title,
+                alt_titles: Vec::new(),
+                dlsite_id,
+                steam_appid,
+                ra_id,
+                store_urls,
+                patch_status,
+                needs_patch,
+                release_date,
+                local_tags,
+            },
+        ));
+    }
+
+    (records, errors)
+}
+
+enum ImportMatch {
+    New,
+    Overwrite { key: String, diff_summary: String },
+    Conflict { reason: String },
+}
+
+fn classify_import_record(rec: &CatalogRecord, existing_meta: &MetadataMap) -> ImportMatch {
+    let mut matched_key: Option<(&str, &GameMeta)> = None;
+
+    for (k, m) in existing_meta {
+        let m_rj = normalize_rj_code(&m.rj);
+        let m_st = normalize_steam_id(&m.steam_id);
+
+        let same_canonical = k == &rec.canonical_id;
+        let same_steam = !rec.steam_appid.is_empty() && !m_st.is_empty() && m_st == rec.steam_appid;
+        let same_rj = !rec.dlsite_id.is_empty() && !m_rj.is_empty() && m_rj == rec.dlsite_id;
+
+        if same_canonical || same_steam || same_rj {
+            if ids_conflict(&m_rj, &m_st, &rec.dlsite_id, &rec.steam_appid) {
+                return ImportMatch::Conflict {
+                    reason: format!(
+                        "與既有條目 `{k}` 識別碼衝突（既有 RJ={m_rj}/Steam={m_st} vs 匯入 RJ={}/Steam={}）",
+                        rec.dlsite_id, rec.steam_appid
+                    ),
+                };
+            }
+            if matched_key.is_none() || same_canonical {
+                matched_key = Some((k.as_str(), m));
+            }
+        }
+    }
+
+    let Some((key, existing)) = matched_key else {
+        return ImportMatch::New;
+    };
+
+    let mut diffs = Vec::new();
+    if !rec.title.is_empty() && existing.display_name.trim() != rec.title.trim() {
+        diffs.push("標題");
+    }
+    if !rec.dlsite_id.is_empty() && normalize_rj_code(&existing.rj) != rec.dlsite_id {
+        diffs.push("RJ");
+    }
+    if !rec.steam_appid.is_empty() && normalize_steam_id(&existing.steam_id) != rec.steam_appid {
+        diffs.push("Steam");
+    }
+    if !rec.ra_id.is_empty() && normalize_ra_code(&existing.ra) != rec.ra_id {
+        diffs.push("RA");
+    }
+    if !rec.release_date.is_empty()
+        && normalize_release_date(&existing.release_date) != rec.release_date
+    {
+        diffs.push("發售日");
+    }
+    let has_new_tag = rec
+        .local_tags
+        .iter()
+        .any(|t| !existing.tags.iter().any(|et| et.eq_ignore_ascii_case(t)));
+    if has_new_tag {
+        diffs.push("標籤");
+    }
+
+    let diff_summary = if diffs.is_empty() {
+        format!("與 `{key}` 完全相同（將略過無變更）")
+    } else {
+        format!("將更新 `{key}`：{}", diffs.join("、"))
+    };
+
+    ImportMatch::Overwrite {
+        key: key.to_string(),
+        diff_summary,
+    }
+}
+
+/// Preview what importing a curated catalog CSV string will add, overwrite, conflict on, or fail to parse.
+#[allow(dead_code)]
+pub fn preview_catalog_import_csv(txt: &str, existing_meta: &MetadataMap) -> ImportPreview {
+    let (records, parse_errors) = parse_curated_csv_with_errors(txt);
+    let mut preview = ImportPreview {
+        total_rows: records.len() + parse_errors.len(),
+        parse_error_count: parse_errors.len(),
+        parse_errors,
+        ..Default::default()
+    };
+
+    for (line_no, rec) in &records {
+        match classify_import_record(rec, existing_meta) {
+            ImportMatch::New => {
+                preview.new_count += 1;
+                if preview.new_entries.len() < MAX_PREVIEW_SAMPLES {
+                    preview.new_entries.push(ImportSampleItem {
+                        line_number: *line_no,
+                        canonical_id: rec.canonical_id.clone(),
+                        title: rec.title.clone(),
+                        detail: format!("來源：{}", rec.source),
+                    });
+                }
+            }
+            ImportMatch::Overwrite { diff_summary, .. } => {
+                preview.overwrite_count += 1;
+                if preview.overwrites.len() < MAX_PREVIEW_SAMPLES {
+                    preview.overwrites.push(ImportSampleItem {
+                        line_number: *line_no,
+                        canonical_id: rec.canonical_id.clone(),
+                        title: rec.title.clone(),
+                        detail: diff_summary,
+                    });
+                }
+            }
+            ImportMatch::Conflict { reason } => {
+                preview.conflict_count += 1;
+                if preview.conflicts.len() < MAX_PREVIEW_SAMPLES {
+                    preview.conflicts.push(ImportSampleItem {
+                        line_number: *line_no,
+                        canonical_id: rec.canonical_id.clone(),
+                        title: rec.title.clone(),
+                        detail: reason,
+                    });
+                }
+            }
+        }
+    }
+
+    preview.skipped_count = preview.conflict_count + preview.parse_error_count;
+    preview
+}
+
+/// Preview importing a curated catalog CSV file from disk.
+#[allow(dead_code)]
+pub fn preview_catalog_import_file(
+    path: &Path,
+    existing_meta: &MetadataMap,
+) -> CheatResult<ImportPreview> {
+    let txt = fs::read_to_string(path)?;
+    Ok(preview_catalog_import_csv(&txt, existing_meta))
+}
+
+/// Apply a curated catalog CSV import into `meta`, reporting exact imported, skipped, and error counts.
+#[allow(dead_code)]
+pub fn apply_catalog_import_csv(
+    txt: &str,
+    meta: &mut MetadataMap,
+    overwrite_existing: bool,
+) -> ImportReport {
+    let (records, parse_errors) = parse_curated_csv_with_errors(txt);
+    let mut report = ImportReport {
+        imported: 0,
+        skipped: parse_errors.len(),
+        errors: parse_errors,
+    };
+
+    for (line_no, rec) in records {
+        let classification = {
+            match classify_import_record(&rec, meta) {
+                ImportMatch::New => (0u8, String::new(), String::new()),
+                ImportMatch::Overwrite { key, .. } => (1u8, key, String::new()),
+                ImportMatch::Conflict { reason } => (2u8, String::new(), reason),
+            }
+        };
+
+        match classification.0 {
+            0 => {
+                let mut entry = GameMeta::default();
+                materialize_meta_fields(
+                    &mut entry,
+                    &rec.title,
+                    &rec.dlsite_id,
+                    &rec.ra_id,
+                    &rec.steam_appid,
+                    &rec.source,
+                    &rec.release_date,
+                );
+                if !rec.local_tags.is_empty() {
+                    entry.tags = normalize_tags(rec.local_tags);
+                }
+                meta.insert(rec.canonical_id, entry);
+                report.imported += 1;
+            }
+            1 => {
+                if !overwrite_existing {
+                    report.skipped += 1;
+                    continue;
+                }
+                let entry = meta.entry(classification.1).or_default();
+                if !rec.title.is_empty() {
+                    entry.display_name = rec.title;
+                }
+                if !rec.dlsite_id.is_empty() {
+                    entry.rj = rec.dlsite_id;
+                }
+                if !rec.steam_appid.is_empty() {
+                    entry.steam_id = rec.steam_appid;
+                }
+                if !rec.ra_id.is_empty() {
+                    entry.ra = rec.ra_id;
+                }
+                if !rec.source.is_empty() && rec.source != "其他" {
+                    entry.source = rec.source;
+                }
+                if !rec.release_date.is_empty() {
+                    entry.release_date = rec.release_date;
+                }
+                if !rec.local_tags.is_empty() {
+                    let mut merged = entry.tags.clone();
+                    merged.extend(rec.local_tags);
+                    entry.tags = normalize_tags(merged);
+                }
+                report.imported += 1;
+            }
+            _ => {
+                report.skipped += 1;
+                report.errors.push((line_no, classification.2));
+            }
+        }
+    }
+
+    report
+}
+
+/// Apply a curated catalog CSV file import into `meta`.
+#[allow(dead_code)]
+pub fn apply_catalog_import_file(
+    path: &Path,
+    meta: &mut MetadataMap,
+    overwrite_existing: bool,
+) -> CheatResult<ImportReport> {
+    let txt = fs::read_to_string(path)?;
+    Ok(apply_catalog_import_csv(&txt, meta, overwrite_existing))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2419,7 +3173,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
     }
 
     #[test]
-    fn reconcile_shared_ra_isolation_and_synthetic_adoption() {
+    fn reconcile_shared_bundle_ra_isolation_and_synthetic_adoption() {
         let dir = temp_test_dir("reconcile");
         let folder_busty = dir.join("072 Project_Busty Elven Babe_ch");
         let folder_29 = dir.join("29歲人妻");
@@ -2430,26 +3184,26 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
 
         let catalog = vec![
             CatalogRecord {
-                canonical_id: "dlsite:RJ00001003".to_string(),
-                source: "DLsite".to_string(),
-                title: "正太被巨乳精靈大姐姐用乳交抓住了！".to_string(),
-                dlsite_id: "RJ00001003".to_string(),
-                ra_id: "RA00001001".to_string(),
-                ..Default::default()
-            },
-            CatalogRecord {
                 canonical_id: "dlsite:RJ00001002".to_string(),
                 source: "DLsite".to_string(),
-                title: "早洩改善訓練～護士大姐姐的強制射精手交".to_string(),
+                title: "正太被巨乳精靈大姐姐用乳交抓住了！".to_string(),
                 dlsite_id: "RJ00001002".to_string(),
                 ra_id: "RA00001001".to_string(),
                 ..Default::default()
             },
             CatalogRecord {
-                canonical_id: "dlsite:RJ00001001".to_string(),
+                canonical_id: "dlsite:RJ00001003".to_string(),
+                source: "DLsite".to_string(),
+                title: "早洩改善訓練～護士大姐姐的強制射精手交".to_string(),
+                dlsite_id: "RJ00001003".to_string(),
+                ra_id: "RA00001001".to_string(),
+                ..Default::default()
+            },
+            CatalogRecord {
+                canonical_id: "dlsite:RJ00001004".to_string(),
                 source: "DLsite".to_string(),
                 title: "口淫風俗店～巨乳大姐姐的口交榨精".to_string(),
-                dlsite_id: "RJ00001001".to_string(),
+                dlsite_id: "RJ00001004".to_string(),
                 ra_id: "RA00001001".to_string(),
                 ..Default::default()
             },
@@ -2469,7 +3223,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
             "072 Project_Busty Elven Babe_ch".to_string(),
             GameMeta {
                 display_name: "正太被巨乳精靈大姐姐用乳交抓住了！".to_string(),
-                rj: "RJ00001003".to_string(),
+                rj: "RJ00001002".to_string(),
                 ra: "RA00001001".to_string(),
                 source: "072".to_string(),
                 tags: vec!["精靈".to_string()],
@@ -2481,7 +3235,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
             "stale_nurse_folder".to_string(),
             GameMeta {
                 display_name: "早洩改善訓練".to_string(),
-                rj: "RJ00001002".to_string(),
+                rj: "RJ00001003".to_string(),
                 ra: "RA00001001".to_string(),
                 source: "072".to_string(),
                 tags: vec!["護士".to_string()],
@@ -2534,10 +3288,10 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
 
         assert!(unified
             .iter()
-            .any(|u| u.rj == "RJ00001002" && u.install_status == InstallStatus::Uninstalled));
+            .any(|u| u.rj == "RJ00001003" && u.install_status == InstallStatus::Uninstalled));
         assert!(unified
             .iter()
-            .any(|u| u.rj == "RJ00001001" && u.install_status == InstallStatus::Uninstalled));
+            .any(|u| u.rj == "RJ00001004" && u.install_status == InstallStatus::Uninstalled));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2661,7 +3415,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
             "busty_elf".to_string(),
             GameMeta {
                 display_name: "正太被巨乳精靈大姐姐用乳交抓住了！".to_string(),
-                rj: "RJ00001003".to_string(),
+                rj: "RJ00001002".to_string(),
                 ra: "RA00001001".to_string(),
                 tags: vec!["精靈/妖精".to_string(), "乳交".to_string()],
                 ..Default::default()
@@ -2671,7 +3425,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
             "nurse_training".to_string(),
             GameMeta {
                 display_name: "早洩改善訓練".to_string(),
-                rj: "RJ00001002".to_string(),
+                rj: "RJ00001003".to_string(),
                 ra: "RA00001001".to_string(),
                 tags: vec!["護士".to_string()],
                 ..Default::default()
@@ -2753,11 +3507,11 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
         assert!(res_wife.added_tags.contains(&"人妻".to_string()));
         assert!(res_wife.added_tags.contains(&"巨乳/爆乳".to_string()));
 
-        // Case C: Shared RA00001001 MUST NOT leak tags from RJ00001003 to RJ00001002
+        // Case C: Shared RA00001001 MUST NOT leak tags from RJ00001002 to RJ00001003
         let entry_nurse = UnifiedGameEntry {
-            meta_key: "dlsite:RJ00001002".to_string(),
+            meta_key: "dlsite:RJ00001003".to_string(),
             display_name: "早洩改善訓練".to_string(),
-            rj: "RJ00001002".to_string(),
+            rj: "RJ00001003".to_string(),
             ra: "RA00001001".to_string(),
             steam_id: String::new(),
             folder_name: None,
@@ -2804,15 +3558,15 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
     fn shared_ra_synthetic_adoption_and_cover_hints_and_install_path_precedence_regressions() {
         let dir = temp_test_dir("gate2_regressions");
 
-        // 1. Folder carrying shared RA00001001 without matching RJ/title must NOT adopt dlsite:RJ00001002
+        // 1. Folder carrying shared RA00001001 without matching RJ/title must NOT adopt dlsite:RJ00001003
         let folder_ra_only = dir.join("MysteryGame [RA00001001]");
         fs::create_dir_all(&folder_ra_only).unwrap();
         let mut meta_adopt = MetadataMap::new();
         meta_adopt.insert(
-            "dlsite:RJ00001002".to_string(),
+            "dlsite:RJ00001003".to_string(),
             GameMeta {
                 display_name: "早洩改善訓練".to_string(),
-                rj: "RJ00001002".to_string(),
+                rj: "RJ00001003".to_string(),
                 ra: "RA00001001".to_string(),
                 rating: Some(5),
                 ..Default::default()
@@ -2874,37 +3628,37 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
         assert_eq!(installed_45.rating, Some(4));
         assert_eq!(installed_45.collections, vec!["精選"]);
 
-        // 3. Shared-RA cover_hints isolation: sibling cover 072_護士_RA00001001_RJ00001002.webp
-        // must NOT leak "護士" onto RJ00001003 or onto an RA-only entry when catalog has multiple owners
+        // 3. Shared-RA cover_hints isolation: sibling cover 072_護士_RA00001001_RJ00001003.webp
+        // must NOT leak "護士" onto RJ00001002 or onto an RA-only entry when catalog has multiple owners
         let mut cover_idx = HashMap::new();
         cover_idx.insert(
-            "072_sample_ra00001001_rj00001002".to_string(),
-            dir.join("072_護士_RA00001001_RJ00001002.webp"),
+            "072_護士_ra00001001_rj00001003".to_string(),
+            dir.join("072_護士_RA00001001_RJ00001003.webp"),
         );
         let catalog_ra = vec![
             CatalogRecord {
-                canonical_id: "dlsite:RJ00001003".to_string(),
-                dlsite_id: "RJ00001003".to_string(),
+                canonical_id: "dlsite:RJ00001002".to_string(),
+                dlsite_id: "RJ00001002".to_string(),
                 ra_id: "RA00001001".to_string(),
                 title: "正太被巨乳精靈大姐姐用乳交抓住了！".to_string(),
                 ..Default::default()
             },
             CatalogRecord {
-                canonical_id: "dlsite:RJ00001002".to_string(),
-                dlsite_id: "RJ00001002".to_string(),
+                canonical_id: "dlsite:RJ00001003".to_string(),
+                dlsite_id: "RJ00001003".to_string(),
                 ra_id: "RA00001001".to_string(),
                 title: "早洩改善訓練".to_string(),
                 ..Default::default()
             },
         ];
         let elf_entry = UnifiedGameEntry {
-            meta_key: "dlsite:RJ00001003".to_string(),
+            meta_key: "dlsite:RJ00001002".to_string(),
             display_name: "爆乳精靈".to_string(),
             alt_titles: Vec::new(),
             folder_name: None,
             install_status: InstallStatus::Uninstalled,
             source: "072".to_string(),
-            rj: "RJ00001003".to_string(),
+            rj: "RJ00001002".to_string(),
             ra: "RA00001001".to_string(),
             steam_id: String::new(),
             release_date: String::new(),
@@ -2995,10 +3749,10 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
                 ..Default::default()
             },
             CatalogRecord {
-                canonical_id: "dlsite:RJ00001001".to_string(),
+                canonical_id: "dlsite:RJ00001004".to_string(),
                 source: "DLsite".to_string(),
                 title: "口淫風俗店".to_string(),
-                dlsite_id: "RJ00001001".to_string(),
+                dlsite_id: "RJ00001004".to_string(),
                 ra_id: "RA00001001".to_string(),
                 ..Default::default()
             },
@@ -3037,7 +3791,7 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
             &HashMap::new(),
             &CloudPatchIndex::default(),
         );
-        // Both 1room variants remain separate installed entries, Sample Installed Game installed, VJ008906..VJ009891 + RJ337973 + RJ00001001 uninstalled
+        // Both 1room variants remain separate installed entries, Sample Installed Game installed, VJ008906..VJ009891 + RJ337973 + RJ00001004 uninstalled
         assert_eq!(count_by_install_status(&unified_fixture), (8, 3, 5));
         let u_1room_xh = unified_fixture
             .iter()
@@ -3059,5 +3813,205 @@ Steam購買,待查遊戲,,9999991,https://store.steampowered.com/app/9999991/,E,
         assert!(unified_fixture.iter().any(|u| u.rj == "VJ009891"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_check_detects_all_issue_kinds_and_ignores_shared_ra() {
+        let dir = temp_test_dir("health_check");
+        let valid_dir = dir.join("ValidGame");
+        fs::create_dir_all(&valid_dir).unwrap();
+        let valid_exe = valid_dir.join("Game.exe");
+        fs::write(&valid_exe, b"MZ").unwrap();
+        let valid_cover = dir.join("cover.webp");
+        fs::write(&valid_cover, b"RIFF").unwrap();
+
+        let no_exe_dir = dir.join("NoExeGame");
+        fs::create_dir_all(&no_exe_dir).unwrap();
+
+        let mut g_ok = make_installed_entry("ValidGame", valid_dir);
+        g_ok.exe_path = Some(valid_exe);
+
+        let g_no_exe = make_installed_entry("NoExeGame", no_exe_dir);
+
+        let entries = vec![
+            // Healthy entry sharing RA00001001 with entry #2 -> NO DuplicateId for RA!
+            UnifiedGameEntry {
+                meta_key: "valid_game".to_string(),
+                display_name: "健康遊戲".to_string(),
+                alt_titles: Vec::new(),
+                folder_name: Some("ValidGame".to_string()),
+                install_status: InstallStatus::Installed,
+                source: "072".to_string(),
+                rj: "RJ00001002".to_string(),
+                ra: "RA00001001".to_string(),
+                steam_id: String::new(),
+                release_date: "2025-01-01".to_string(),
+                tags: vec!["RPG".to_string()],
+                collections: Vec::new(),
+                notes: String::new(),
+                rating: None,
+                last_played_ts: 0,
+                added_ts: 0,
+                latest_save_ts: 0,
+                cover_path: Some(valid_cover.clone()),
+                installed: Some(g_ok),
+                patch_info: None,
+                store_urls: Vec::new(),
+                in_curated_catalog: true,
+            },
+            // Missing exe + missing cover + missing tags + shares RA00001001
+            UnifiedGameEntry {
+                meta_key: "no_exe_game".to_string(),
+                display_name: "缺執行檔遊戲".to_string(),
+                alt_titles: Vec::new(),
+                folder_name: Some("NoExeGame".to_string()),
+                install_status: InstallStatus::Installed,
+                source: "072".to_string(),
+                rj: "RJ00001003".to_string(),
+                ra: "RA00001001".to_string(),
+                steam_id: String::new(),
+                release_date: String::new(),
+                tags: Vec::new(),
+                collections: Vec::new(),
+                notes: String::new(),
+                rating: None,
+                last_played_ts: 0,
+                added_ts: 0,
+                latest_save_ts: 0,
+                cover_path: None,
+                installed: Some(g_no_exe),
+                patch_info: None,
+                store_urls: Vec::new(),
+                in_curated_catalog: false,
+            },
+            // Unbound entry duplicating RJ00001002
+            UnifiedGameEntry {
+                meta_key: "dup_unbound".to_string(),
+                display_name: "重複未安裝".to_string(),
+                alt_titles: Vec::new(),
+                folder_name: None,
+                install_status: InstallStatus::Uninstalled,
+                source: "DLsite".to_string(),
+                rj: "RJ00001002".to_string(),
+                ra: String::new(),
+                steam_id: String::new(),
+                release_date: String::new(),
+                tags: vec!["純愛".to_string()],
+                collections: Vec::new(),
+                notes: String::new(),
+                rating: None,
+                last_played_ts: 0,
+                added_ts: 0,
+                latest_save_ts: 0,
+                cover_path: Some(valid_cover),
+                installed: None,
+                patch_info: None,
+                store_urls: Vec::new(),
+                in_curated_catalog: true,
+            },
+        ];
+
+        let mut metadata = MetadataMap::new();
+        metadata.insert(
+            "broken_orphan".to_string(),
+            GameMeta {
+                display_name: "壞路徑遊戲".to_string(),
+                install_path: dir.join("DoesNotExist").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+
+        let issues = run_health_check(&entries, &metadata);
+        let has = |kind: HealthIssueKind, key: &str| {
+            issues.iter().any(|i| i.kind == kind && i.meta_key == key)
+        };
+        assert!(has(HealthIssueKind::BrokenPath, "broken_orphan"));
+        assert!(has(HealthIssueKind::MissingExe, "no_exe_game"));
+        assert!(has(HealthIssueKind::MissingCover, "no_exe_game"));
+        assert!(has(HealthIssueKind::MissingTags, "no_exe_game"));
+        assert!(has(HealthIssueKind::UnboundEntry, "dup_unbound"));
+
+        // DuplicateId should trigger once for RJ00001002, NOT for shared RA00001001
+        let dup_issues: Vec<&HealthIssue> = issues
+            .iter()
+            .filter(|i| i.kind == HealthIssueKind::DuplicateId)
+            .collect();
+        assert_eq!(dup_issues.len(), 1);
+        assert!(dup_issues[0].detail.contains("RJ00001002"));
+        assert!(!dup_issues[0].detail.contains("RA00001001"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_import_preview_and_apply_report_exact_counts_and_errors() {
+        let mut meta = MetadataMap::new();
+        meta.insert(
+            "dlsite:RJ01000001".to_string(),
+            GameMeta {
+                display_name: "舊名稱".to_string(),
+                rj: "RJ01000001".to_string(),
+                steam_id: "111111".to_string(),
+                source: "Steam".to_string(),
+                tags: vec!["RPG".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let csv_data = "\
+來源,標題,DLsite編號,Steam AppID,商店連結,patch分類,發售日,標籤
+Steam,新名稱,RJ01000001,111111,,A,2025-02-01,純愛
+DLsite,全新遊戲,RJ02000002,,,A,2024-12-10,SLG
+Steam,衝突遊戲,RJ01000001,999999,,A,,
+DLsite,壞資料,NOT_AN_ID,BAD_STEAM,,A,bad-date,
+DLsite,, , ,, , ,
+";
+
+        let preview = preview_catalog_import_csv(csv_data, &meta);
+        assert_eq!(preview.new_count, 1);
+        assert_eq!(preview.overwrite_count, 1);
+        assert_eq!(preview.conflict_count, 1);
+        assert!(preview.parse_error_count >= 3);
+        assert_eq!(preview.new_entries[0].line_number, 3);
+        assert_eq!(preview.overwrites[0].line_number, 2);
+        assert_eq!(preview.conflicts[0].line_number, 4);
+        assert!(preview
+            .parse_errors
+            .iter()
+            .any(|(ln, msg)| *ln == 5 && msg.contains("DLsite")));
+        assert!(preview
+            .parse_errors
+            .iter()
+            .any(|(ln, msg)| *ln == 5 && msg.contains("Steam")));
+        assert!(preview
+            .parse_errors
+            .iter()
+            .any(|(ln, msg)| *ln == 5 && msg.contains("發售日")));
+        assert!(preview.parse_errors.iter().any(|(ln, _)| *ln == 6));
+
+        // Apply with overwrite_existing = false keeps existing entry untouched
+        let mut meta_no_overwrite = meta.clone();
+        let rep_skip = apply_catalog_import_csv(csv_data, &mut meta_no_overwrite, false);
+        assert_eq!(rep_skip.imported, 1);
+        assert_eq!(
+            meta_no_overwrite["dlsite:RJ01000001"].display_name,
+            "舊名稱"
+        );
+        assert!(meta_no_overwrite.contains_key("dlsite:RJ02000002"));
+        assert!(!rep_skip.errors.is_empty());
+
+        // Apply with overwrite_existing = true updates matching entry & merges tags
+        let mut meta_overwrite = meta;
+        let rep_ow = apply_catalog_import_csv(csv_data, &mut meta_overwrite, true);
+        assert_eq!(rep_ow.imported, 2);
+        let updated = &meta_overwrite["dlsite:RJ01000001"];
+        assert_eq!(updated.display_name, "新名稱");
+        assert_eq!(updated.release_date, "2025-02-01");
+        assert!(updated.tags.contains(&"RPG".to_string()));
+        assert!(updated.tags.contains(&"純愛".to_string()));
+        assert!(rep_ow
+            .errors
+            .iter()
+            .any(|(ln, msg)| *ln == 4 && msg.contains("衝突")));
     }
 }

@@ -12,7 +12,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::backup::{app_root, atomic_write, backup_corrupt_file};
+use crate::backup::{
+    app_root, atomic_write, backup_corrupt_file, create_metadata_backup,
+    create_metadata_backup_in_dir,
+};
+#[allow(unused_imports)]
+pub use crate::backup::{list_metadata_backups, restore_metadata_backup};
 use crate::error::{CheatError, CheatResult};
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -113,13 +118,80 @@ pub fn load_metadata() -> MetadataMap {
     load_metadata_checked().0
 }
 
+/// Bounded in-memory undo stack for [`MetadataMap`] edits.
+#[derive(Debug, Clone)]
+pub struct MetadataUndoStack {
+    max_depth: usize,
+    entries: Vec<(String, MetadataMap)>,
+}
+
+impl Default for MetadataUndoStack {
+    fn default() -> Self {
+        Self::new(20)
+    }
+}
+
+#[allow(dead_code)]
+impl MetadataUndoStack {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth: max_depth.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, label: impl Into<String>, snapshot: MetadataMap) {
+        if self.entries.len() >= self.max_depth {
+            self.entries.remove(0);
+        }
+        self.entries.push((label.into(), snapshot));
+    }
+
+    pub fn undo(&mut self) -> Option<(String, MetadataMap)> {
+        self.entries.pop()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn peek_label(&self) -> Option<&str> {
+        self.entries.last().map(|(lbl, _)| lbl.as_str())
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub fn save_metadata_to(meta: &MetadataMap, p: &Path) -> CheatResult<()> {
     let txt = serde_json::to_string_pretty(meta)?;
     atomic_write(p, txt.as_bytes())
 }
 
+/// Snapshot existing metadata file into `backup_dir` (pruned to last 20) before overwriting `p`.
+#[allow(dead_code)]
+pub fn save_metadata_to_with_backup(
+    meta: &MetadataMap,
+    p: &Path,
+    backup_dir: &Path,
+) -> CheatResult<()> {
+    let _ = create_metadata_backup_in_dir(p, backup_dir)?;
+    save_metadata_to(meta, p)
+}
+
 pub fn save_metadata(meta: &MetadataMap) -> CheatResult<()> {
-    save_metadata_to(meta, &meta_file_path())
+    let p = meta_file_path();
+    let _ = create_metadata_backup(&p)?;
+    save_metadata_to(meta, &p)
 }
 
 pub fn save_metadata_bytes_to(bytes: &[u8], p: &Path) -> CheatResult<()> {
@@ -127,7 +199,9 @@ pub fn save_metadata_bytes_to(bytes: &[u8], p: &Path) -> CheatResult<()> {
 }
 
 pub fn save_metadata_bytes(bytes: &[u8]) -> CheatResult<()> {
-    save_metadata_bytes_to(bytes, &meta_file_path())
+    let p = meta_file_path();
+    let _ = create_metadata_backup(&p)?;
+    save_metadata_bytes_to(bytes, &p)
 }
 
 pub fn default_clean_name(folder_name: &str) -> String {
@@ -2079,5 +2153,88 @@ mod tests {
         );
         let empty = serde_json::json!({});
         assert_eq!(extract_steam_cover_url(&empty), None);
+    }
+
+    #[test]
+    fn metadata_undo_stack_push_undo_and_bounded_depth() {
+        let mut stack = MetadataUndoStack::new(2);
+        assert!(!stack.can_undo());
+        assert!(stack.is_empty());
+        assert_eq!(stack.undo(), None);
+
+        let mut s1 = MetadataMap::new();
+        s1.insert(
+            "g1".to_string(),
+            GameMeta {
+                display_name: "First".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut s2 = MetadataMap::new();
+        s2.insert(
+            "g2".to_string(),
+            GameMeta {
+                display_name: "Second".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut s3 = MetadataMap::new();
+        s3.insert(
+            "g3".to_string(),
+            GameMeta {
+                display_name: "Third".to_string(),
+                ..Default::default()
+            },
+        );
+
+        stack.push("edit 1", s1);
+        stack.push("edit 2", s2.clone());
+        stack.push("edit 3", s3.clone()); // evicts "edit 1"
+        assert!(stack.can_undo());
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.peek_label(), Some("edit 3"));
+
+        assert_eq!(stack.undo(), Some(("edit 3".to_string(), s3)));
+        assert_eq!(stack.undo(), Some(("edit 2".to_string(), s2)));
+        assert!(!stack.can_undo());
+        assert_eq!(stack.undo(), None);
+    }
+
+    #[test]
+    fn save_metadata_to_with_backup_snapshots_previous_version() {
+        let dir =
+            std::env::temp_dir().join(format!("hgame_meta_save_bak_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let meta_path = dir.join("game_metadata.json");
+        let bak_dir = dir.join("_metadata");
+
+        let mut v1 = MetadataMap::new();
+        v1.insert(
+            "g1".to_string(),
+            GameMeta {
+                display_name: "V1".to_string(),
+                ..Default::default()
+            },
+        );
+        save_metadata_to_with_backup(&v1, &meta_path, &bak_dir).unwrap();
+        assert!(crate::backup::list_metadata_backups_in_dir(&bak_dir, &meta_path).is_empty());
+
+        let mut v2 = v1.clone();
+        v2.get_mut("g1").unwrap().display_name = "V2".to_string();
+        save_metadata_to_with_backup(&v2, &meta_path, &bak_dir).unwrap();
+
+        let snaps = crate::backup::list_metadata_backups_in_dir(&bak_dir, &meta_path);
+        assert_eq!(snaps.len(), 1);
+        let (bak_map, err) = load_metadata_checked_from(&snaps[0].path);
+        assert!(err.is_none());
+        assert_eq!(bak_map["g1"].display_name, "V1");
+
+        crate::backup::restore_metadata_backup_to(&snaps[0].path, &meta_path).unwrap();
+        let (restored, r_err) = load_metadata_checked_from(&meta_path);
+        assert!(r_err.is_none());
+        assert_eq!(restored["g1"].display_name, "V1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

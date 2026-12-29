@@ -4,57 +4,73 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange?style=flat-square&logo=rust)
 ![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-0078D6?style=flat-square&logo=windows)
-![Version](https://img.shields.io/badge/Release-v1.2.0-1C9A4E?style=flat-square)
+![Version](https://img.shields.io/badge/Release-v1.3.0-1C9A4E?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-66C0F4?style=flat-square)
 
 <p align="center">
-  <img src="docs/hero-dual-pane.svg" alt="Hgame管理 Steam 雙欄遊戲庫介面示意" width="100%" />
+  <img src="docs/screenshot-dual-pane.png" alt="Hgame管理 Steam 雙欄遊戲庫介面" width="100%" />
 </p>
 
 ---
 
-## ✨ 特色亮點
+## 介面預覽
 
-- **Steam 雙欄遊戲庫 × 16:10 封面牆**：一鍵在「**雙欄**」與「**封面牆**」視圖間切換，採用統一扁平的 Steam 現代風按鈕系統（主動作強調色、次動作統一深灰藍扁平按鈕、精簡去噪音設計）。
-- **未安裝也能統一翻找**：整合 **DLsite（`RJ`/`VJ`/`BJ`/`RE`）**、**072Project（`RA`）** 與 **Steam（`AppID`）**，支援匯入本地整理清單（`game_catalog.csv` / `.md`），即使尚未安裝於本機的作品也能瀏覽、搜尋、分類與撰寫筆記。
-- **已安裝 / 未安裝嚴格功能隔離**：左側清單頂部提供 **全部 / 已安裝 / 未安裝** 分段切換，並透過能力矩陣（`capabilities_for` / `guard_action`）同時在介面與邏輯層隔離操作。
-- **純離線「取得標籤 (本地)」**：僅讀取本地整理清單、`game_metadata.json`、補丁狀態覆蓋層與封面索引，**不額外連線抓取線上標籤**，確保離線隱私與速度。
-- **多引擎存檔編輯 + F10 即時面板 + 通用記憶體掃描**：內建 8 大存檔解析器、無侵入式即時修改外掛，以及通用 Win32 記憶體掃描與數值鎖定。
-- **雙端協作單向同步（Split-Authority）**：透過 `sync/cheat-owned-games.csv` 乾淨匯出已購清單（不含混雜標籤與本機路徑），並內建讀取失敗與空清單覆寫防護。
-
----
-
-## 🧭 已安裝 vs 未安裝隔離設計
-
+### 16:10 封面牆視圖
 <p align="center">
-  <img src="docs/isolation-comparison.svg" alt="已安裝與未安裝功能隔離對照" width="100%" />
+  <img src="docs/screenshot-cover-gallery.png" alt="Hgame管理 16:10 封面牆視圖" width="100%" />
 </p>
+
+### 精簡小視窗模式（960x640）
+<p align="center">
+  <img src="docs/screenshot-compact.png" alt="Hgame管理 精簡小視窗模式" width="80%" />
+</p>
+
+---
+
+## 特色亮點
+
+- **精簡雙列工具列 × 智慧收藏**：上方常駐工具列僅保留「來源／收藏／進度」3 個高頻篩選，評分、引擎、資料庫、排序、智慧收藏（`SavedFilterPreset`）、健康檢查、匯入清單與備份紀錄皆收納於「**進階篩選**」面板；標籤列預設折疊，版面清爽不擁擠。
+- **Steam 雙欄遊戲庫 × 16:10 封面牆**：
+  - 左側清單內建 `32x20` 縮圖與清晰「已安裝／未安裝」狀態膠囊。
+  - 封面牆針對未安裝項目加上柔和暗化與「未安裝」角標，滑鼠懸停即可一鍵「**啟動**」或「**綁定**」。
+- **鍵盤操作與多選批次編輯**：
+  - 支援 `Ctrl+F` 搜尋、`↑/↓` 切換、`Enter` 啟動或綁定、`Esc` 清除、`Ctrl+Z` 復原編輯，以及清單雙擊直接啟動／綁定。
+  - 支援 `Ctrl+Click` / `Shift+Click` 複選多款遊戲，透過「**批次編輯**」視窗一次增刪標籤、設定收藏分類、評分或「已遊玩」狀態，並建立單一復原快照。
+- **健康檢查、清單匯入預覽與中繼資料復原**：
+  - **健康檢查**：自動偵測失效路徑、缺少執行檔、重複識別碼（排除共用合集 `RA` 編號）、缺封面、缺標籤與未綁定條目，並支援勾選批次修復。
+  - **CSV 匯入預覽**：正式寫入前預覽新增、覆寫、衝突與含行號的解析錯誤，匯入後回傳完整結果報告。
+  - **復原與歷史快照**：`game_metadata.json` 每次覆寫前自動保存時間戳記備份（保留最近 20 份），支援 `Ctrl+Z` 即時復原與視窗內一鍵還原。
+- **已安裝 / 未安裝嚴格功能隔離**：透過能力矩陣（`capabilities_for` / `guard_action`）同時在介面與邏輯層隔離操作。
+- **純離線「取得標籤 (本地)」與多引擎修改器**：內建 8 大存檔解析器、無侵入式即時修改面板（F10）與通用 Win32 記憶體掃描。
+
+---
+
+## 已安裝 vs 未安裝隔離設計
 
 | 功能 | 已安裝遊戲 | 未安裝資料庫條目 |
 | :--- | :---: | :---: |
-| 瀏覽、搜尋、收藏分類、評分、筆記、封面編輯 | ✅ | ✅ |
-| 取得標籤（本地離線來源）與手動編輯標籤 | ✅ | ✅ |
-| 商店頁面跳轉與補丁狀態提示（人類可讀繁中） | ✅ | ✅ |
-| 手動綁定 / 解除綁定本地安裝資料夾 | ✅（解除） | ✅（綁定轉已安裝） |
-| 啟動遊戲 / 開啟資料夾 / 指定 `.exe` | ✅ | 🚫 隱藏並阻斷 |
-| F10 即時修改外掛 / 存檔編輯 / 記憶體掃描 | ✅ | 🚫 隱藏並阻斷 |
-| 隨機抽選（僅抽選未遊玩項目） | ✅ | 🚫 排除 |
+| 瀏覽、搜尋、收藏分類、評分、筆記、封面編輯 | 支援 | 支援 |
+| 取得標籤（本地離線來源）與批次編輯 | 支援 | 支援 |
+| 商店頁面跳轉與補丁狀態提示（繁中） | 支援 | 支援 |
+| 手動綁定 / 解除綁定本地安裝資料夾 | 解除綁定 | 綁定轉已安裝 |
+| 啟動遊戲 / 開啟資料夾 / 指定 `.exe` | 支援 | 隱藏並阻斷 |
+| F10 即時修改外掛 / 存檔編輯 / 記憶體掃描 | 支援 | 隱藏並阻斷 |
+| 隨機抽選（僅抽選未遊玩項目） | 支援 | 排除 |
 
 ---
 
-## 🗂 主要功能詳解
+## 主要功能詳解
 
 ### 1. 跨來源統一遊戲庫與篩選
+- **首次啟動引導**：尚未設定任何遊戲資料夾與清單時，顯示三步驟引導卡片（加入資料夾 → 匯入整理清單 → 補抓本地標籤）。
 - **多資料庫根目錄管理**：支援新增／移除多個本地遊戲根目錄、分庫重掃，以及手動加入單一獨立資料夾。
-- **智慧快取與多執行緒掃描**：啟動先從 `library_cache.json` 秒開，背景並行掃描並自動保留離線磁碟快取與手動綁定資料夾。
-- **多維度即時篩選與排序**：
-  - 依 **安裝狀態**、**平台來源（DLsite / Steam / 072 / 其他）**、**收藏分類**、**評分**、**遊玩進度**、**引擎**、**關鍵字** 與 **多標籤**（左鍵複選／右鍵單選跳轉）即時篩選。
-  - 支援 **入庫時間、最近遊玩、名稱、上市日期** 升降冪排序並自動記憶偏好。
+- **智慧快取與多執行緒掃描**：啟動先從 `library_cache.json` 秒開，背景並行掃描並保留離線磁碟快取與手動綁定資料夾。
+- **智慧收藏（Filter Presets）**：可將目前搜尋與篩選條件存為具名組合，一鍵套用或右鍵刪除（持久化於 `cheat_config.json`）。
 
 ### 2. 完整資料編輯與商店整合
-- **持久化中繼資料（`game_metadata.json`）**：可編輯顯示標題、編號、來源、標籤、收藏分類（`collections`）、個人筆記（`notes`）、評分（`rating`）、自訂封面與安裝／啟動路徑（`install_path` / `exe_path`）。
+- **資訊層級優化**：右側詳情頁將高頻資訊（標題、狀態、評分、分類、標籤、筆記、補丁狀態）置於頂部，低頻技術欄位（`meta_key`、原始路徑、編號、`last_played_ts`）收合於「進階資訊」。
 - **貼網址自動擷取編號**：支援 DLsite、072Project 與 Steam 網址直接貼上自動提取純 ID。
-- **WebP 封面快取與 LRU 解碼**：支援剪貼簿貼圖、網址抓圖、本機匯入與背景多執行緒延遲解碼，大型遊戲庫捲動依舊流暢。
+- **WebP 封面快取與 LRU 解碼**：支援剪貼簿貼圖、網址抓圖、本機匯入與背景多執行緒延遲解碼。
 
 ### 3. 雙端協作與資料安全
 
@@ -62,32 +78,30 @@
   <img src="docs/architecture-flow.svg" alt="雙端協作單向同步架構圖" width="100%" />
 </p>
 
-- **乾淨匯出（`sync/cheat-owned-games.csv`）**：固定 8 欄（`canonical_id,dlsite_id,steam_appid,ra_id,title,store,release_date,dlsite_url`），無商店 ID 時自動以 FNV-1a 雜湊 `local:<16-hex>` 避免洩漏資料夾名稱。
-- **嚴格防護機制**：
-  - `game_metadata.json` 讀取失敗或解析異常時自動備份為 `.corrupt.bak` 並**鎖定磁碟寫入與雲端匯出**，防止空清單覆蓋既有資料。
-  - 多個不同 `dlsite_id` 共用同一 `ra_id` 時自動保留各自獨立列並發出警示，絕不誤合併。
-  - 內部補丁分類代號（`A`/`B`/`C`/`D`/`E`）一律轉換為人類可讀的繁體中文狀態標籤，UI 絕不暴露原始代碼。
+- **持久化同步狀態**：每次成功匯出後自動記錄時間、平台筆數與警示清單至 `sync/sync_status.json`，頂部「同步雲端」旁顯示狀態膠囊，點擊即可檢視明細。
+- **乾淨匯出（`sync/cheat-owned-games.csv`）**：固定 8 欄（`canonical_id,dlsite_id,steam_appid,ra_id,title,store,release_date,dlsite_url`），無商店 ID 時自動以 FNV-1a 雜湊 `local:<16-hex>`。
+- **嚴格防護機制**：`game_metadata.json` 讀取異常時自動備份為 `.corrupt.bak` 並鎖定磁碟寫入與雲端匯出，防止空清單覆蓋既有資料。
 
 ---
 
-## 🎮 支援引擎總覽
+## 支援引擎總覽
 
 | 引擎類型 | 存檔格式 | 存檔編輯 | F10 即時面板 | 記憶體掃描 |
 | :--- | :--- | :---: | :---: | :---: |
-| RPG Maker MZ | `.rmmzsave` (zlib) | ✅ | ✅ | ✅ |
-| RPG Maker MV | `.rpgsave` (LZ-String) | ✅ | ✅ | ✅ |
-| RPG Maker XP / VX Ace (RGSS1 / RGSS3) | `.rxdata` / `.rvdata2` (Ruby Marshal) | ✅ | ✅ | ✅ |
-| TyranoScript (NW.js) | `.sav` | ✅ | ✅ | ✅ |
-| Unity (EasySave3 明文 / gzip / base64) | `.es3` | ✅ | — | ✅ |
-| Unity PlayerPrefs | Windows Registry | ✅ | — | ✅ |
-| Unreal Engine (GVAS) | `.sav` | ✅ | — | ✅ |
-| Godot (Text Resource) | `.tres` / `.cfg` | ✅ | — | ✅ |
-| Flash / Adobe AIR | `.sol` (AMF3) | ✅ | — | ✅ |
-| Unity / WolfRPG / Clickteam / 一般 Win32 | — | — | — | ✅ |
+| RPG Maker MZ | `.rmmzsave` (zlib) | 支援 | 支援 | 支援 |
+| RPG Maker MV | `.rpgsave` (LZ-String) | 支援 | 支援 | 支援 |
+| RPG Maker XP / VX Ace (RGSS1 / RGSS3) | `.rxdata` / `.rvdata2` (Ruby Marshal) | 支援 | 支援 | 支援 |
+| TyranoScript (NW.js) | `.sav` | 支援 | 支援 | 支援 |
+| Unity (EasySave3 明文 / gzip / base64) | `.es3` | 支援 | — | 支援 |
+| Unity PlayerPrefs | Windows Registry | 支援 | — | 支援 |
+| Unreal Engine (GVAS) | `.sav` | 支援 | — | 支援 |
+| Godot (Text Resource) | `.tres` / `.cfg` | 支援 | — | 支援 |
+| Flash / Adobe AIR | `.sol` (AMF3) | 支援 | — | 支援 |
+| Unity / WolfRPG / Clickteam / 一般 Win32 | — | — | — | 支援 |
 
 ---
 
-## 🛠 建置與快速開始（Windows）
+## 建置與快速開始（Windows）
 
 ### 環境需求
 - Windows 10 / 11（64-bit）
@@ -109,12 +123,12 @@ cargo build --release
 Hgame管理/
 ├── hgame_manager.exe
 ├── overlays/
-│   ├── mtool_nwjs_overlay.js
-│   ├── mtool_rgss_hook.rb
-│   └── MToolUnityOverlay.cs
+│   ├── live_nwjs_overlay.js
+│   ├── live_rgss_hook.rb
+│   └── LiveUnityOverlay.cs
 ├── game_catalog.csv       # （選填）未安裝／跨平台整理清單
 ├── game_catalog.md        # （選填）整理清單 Markdown 版
-└── sync/                  # （自動產生）單向匯出與補丁狀態覆蓋區
+└── sync/                  # （自動產生）單向匯出、同步狀態與補丁覆蓋區
 ```
 
 ### 命令列工具參數
@@ -126,27 +140,35 @@ hgame_manager.exe --install-all-hooks   # 批次安裝支援遊戲的 F10 即時
 
 ---
 
-## 🔒 隱私與本機資料說明
+## 隱私與本機資料說明
 
 所有個人設定、遊戲清單與快取均僅存放於執行檔同層目錄（已全數列入 `.gitignore`，絕不進入程式碼庫）：
 
-- `cheat_config.json`：資料庫根目錄、獨立資料夾、排序偏好與選填清單路徑
+- `cheat_config.json`：資料庫根目錄、獨立資料夾、排序偏好、智慧收藏與選填清單路徑
 - `game_metadata.json`：顯示標題、編號、來源、標籤、收藏分類、筆記、評分與安裝／啟動路徑
 - `library_cache.json`：快速啟動掃描快取
 - `covers/`：本地 WebP 封面快取
-- `backups/`：存檔修改前自動建立的時間戳記備份
-- `sync/`：雙端單向同步交換檔案
+- `backups/`：存檔修改前與中繼資料覆寫前自動建立的時間戳記備份（`_metadata/` 保留最近 20 份）
+- `sync/`：雙端單向同步交換檔案與 `sync_status.json`
 
 ---
 
-## 📜 版本紀錄
+## 版本紀錄
 
-- **v1.2.0**：全新 Steam 雙欄遊戲庫與未安裝資料庫整合、已安裝／未安裝功能嚴格隔離、純離線本地標籤取得、收藏／評分／筆記欄位、雙端協作單向同步與空清單防護、**統一 Steam 現代風按鈕與精簡 Emoji 改版**、補齊 64 項自動化測試。
-- **v1.1.0**：穩定度、安全性、效能大幅強化與 UI/UX 優化。
+- **v1.3.0**：
+  - 將 12,648 行 `gui.rs` 模組化拆分為 7 個清晰子模組（`src/gui/`）。
+  - 全面移除舊版命名品牌字樣，統一使用 `live_*` / `LiveUnityOverlay.cs`（保留舊版 hook 偵測與清理相容）。
+  - 精簡雙列工具列、折疊標籤列與右側「進階資訊」層級；移除雜訊 emoji 並收斂說明至 `?` 懸停提示。
+  - 新增左側清單縮圖與狀態膠囊、封面牆懸停快捷「啟動／綁定」與未安裝暗化效果。
+  - 新增鍵盤快捷鍵（`Ctrl+F`、`↑/↓`、`Enter`、`Esc`、`Ctrl+Z`）、雙擊啟動／綁定與 `Ctrl`/`Shift` 多選批次編輯。
+  - 新增健康檢查、CSV 匯入預覽與結果報告、中繼資料復原與歷史備份還原、持久化同步狀態明細、智慧收藏與首次啟動三步驟引導。
+  - 補齊 72 項自動化單元測試，並以真實執行畫面更新 README 截圖。
+- **v1.2.0**：全新 Steam 雙欄遊戲庫與未安裝資料庫整合、功能嚴格隔離、純離線本地標籤、雙端單向同步與空清單防護。
+- **v1.1.0**：穩定度、安全性、效能強化與 UI/UX 優化。
 - **v1.0.0**：首次公開去個人化版本。
 
 ---
 
-## 📄 授權條款
+## 授權條款
 
 本專案採用 [MIT License](LICENSE) 授權。

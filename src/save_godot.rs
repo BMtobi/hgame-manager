@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn godot_tres_edit_preserves_headers_escapes_and_multiline() {
-        let dir = std::env::temp_dir().join("hgame_cheat_test_godot");
+        let dir = std::env::temp_dir().join("hgame_manager_test_godot");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("Slot_0.tres");
         let content = "\u{feff}[gd_resource type=\"Resource\" script_class=\"SaveData\" load_steps=2 format=3]\n\

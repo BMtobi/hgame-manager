@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn nested_es3_and_plain_json_edit_roundtrip() {
-        let dir = std::env::temp_dir().join("hgame_cheat_test_es3");
+        let dir = std::env::temp_dir().join("hgame_manager_test_es3");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("test_nested.es3");
         let sample = json!({
@@ -611,7 +611,7 @@ mod tests {
         assert!(decode_base64_std("AB=C").is_none());
         assert!(decode_base64_std("AAAA==AA").is_none());
 
-        let dir = std::env::temp_dir().join("hgame_cheat_test_enc");
+        let dir = std::env::temp_dir().join("hgame_manager_test_enc");
         let _ = fs::create_dir_all(&dir);
 
         let gz_path = dir.join("save.dat");

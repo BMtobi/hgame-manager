@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn gvas_roundtrip_edit_and_unlock() {
-        let dir = std::env::temp_dir().join("hgame_cheat_test_gvas");
+        let dir = std::env::temp_dir().join("hgame_manager_test_gvas");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("test.sav");
         let orig = build_synthetic_gvas();
@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn gvas_rejects_missing_none_terminator() {
-        let dir = std::env::temp_dir().join("hgame_cheat_test_gvas_trunc");
+        let dir = std::env::temp_dir().join("hgame_manager_test_gvas_trunc");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("trunc.sav");
         let mut orig = build_synthetic_gvas();
