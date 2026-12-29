@@ -4,8 +4,8 @@
   <h1>Hgame管理 (hgame-manager)</h1>
 
   <p>
-    <strong>以 Rust 原生打造的單檔免安裝 Steam 風格遊戲庫管理、離線標籤與多引擎存檔／即時修改工具。</strong><br/>
-    整合 DLsite、072Project 與 Steam 已安裝及未安裝清單，專為低耗電 Windows 筆電與大型本機遊戲庫設計。
+    <strong>整合 DLsite、072Project 與 Steam 的已安裝及未安裝遊戲清單，專為低耗電 Windows 筆電與大型本機遊戲庫設計。</strong><br/>
+    以 Rust 原生打造的單檔免安裝 Steam 風格管理工具，內建離線標籤分類與多引擎存檔／即時修改功能。
   </p>
 
   <p>
@@ -33,7 +33,7 @@
 ## 為什麼使用 Hgame管理？
 
 - **像 Steam 一樣整理未安裝與已安裝遊戲**：支援匯入跨平台整理清單（DLsite `RJ/VJ/BJ/RE`、072Project `RA`、Steam `AppID`），沒安裝的作品也能搜尋、分類、評分、記筆記，並在功能層嚴格隔離不可用的啟動與修改操作。
-- **單檔原生、輕薄筆電友善**：預設使用 `wgpu` 省電模式（`LowPower`，驅動不相容時自動切換 `--glow` OpenGL），依 CPU 執行緒數自適應縮放封面解析度與 LRU 快取上限，清單與封面牆皆採虛擬捲動。
+- **單檔原生、輕薄筆電友善**：預設採省電 GPU 模式（避免無謂喚醒筆電獨顯），依 CPU 執行緒數自適應縮放封面解析度與快取上限，清單與封面牆皆採虛擬捲動。
 - **離線優先、不汙染個人資料**：標籤補抓僅讀取本地清單與快取，所有中繼資料保存於同層 `game_metadata.json`，覆寫前自動保留最近 20 份備份並支援 `Ctrl+Z` 復原。
 - **一套工具搞定管理與修改**：內建多引擎存檔編輯器、無侵入式 F10 即時面板與通用 Win32 記憶體掃描，另支援個別遊戲 **Locale Emulator 轉區啟動與啟動參數**。
 
@@ -99,7 +99,7 @@ Hgame管理/
 
 ### 1. 已安裝 vs 未安裝嚴格隔離
 
-程式透過 `capabilities_for` / `guard_action` 在 UI 與動作層同步強制隔離，避免誤操作未安裝條目：
+程式在介面與操作層同步強制隔離，避免誤操作未安裝條目：
 
 | 操作項目 | 已安裝遊戲 | 未安裝資料庫條目 |
 | :--- | :---: | :---: |
@@ -131,7 +131,7 @@ Hgame管理/
   <img src="docs/architecture-flow.svg" alt="雙端協作單向同步架構圖" width="100%" />
 </p>
 
-- **單向乾淨匯出（`sync/cheat-owned-games.csv`）**：固定 8 欄（`canonical_id,dlsite_id,steam_appid,ra_id,title,store,release_date,dlsite_url`），不匯出混雜標籤與本機路徑；無商店 ID 時自動以 FNV-1a 雜湊產生 `local:<16-hex>`。
+- **單向乾淨匯出（`sync/cheat-owned-games.csv`）**：固定 8 欄，不匯出混雜標籤與本機路徑；無商店 ID 的本地條目會自動改用雜湊識別碼，避免洩漏資料夾名稱。
 - **持久化同步狀態（`sync/sync_status.json`）**：頂部「同步雲端」旁顯示上次匯出時間、筆數與警示數，點擊可展開詳情。
 - **毀損防護**：`game_metadata.json` 讀取異常時自動備份為 `.corrupt.bak` 並鎖定磁碟寫入與匯出，避免空清單覆蓋既有資料。
 - **內部代碼隔離**：補丁分類原始代號不顯示於介面，一律轉換為人類可讀的繁體中文標籤。
@@ -164,7 +164,7 @@ hgame_manager.exe --list                # 列出掃描到的已安裝遊戲與�
 hgame_manager.exe --install-all-hooks   # 批次安裝支援遊戲的 F10 即時面板
 hgame_manager.exe --export-owned        # 單向匯出乾淨已購清單至 sync/
 hgame_manager.exe --test                # 執行本機遊戲庫與記憶體掃描自我測試
-hgame_manager.exe --glow                # 強制使用 OpenGL (glow) 渲染模式啟動
+hgame_manager.exe --glow                # 強制使用 OpenGL (glow) 渲染模式啟動（預設為 wgpu LowPower 省電模式，驅動不相容時會自動切換）
 ```
 
 ### 本機資料檔案（皆不進入 Git）
